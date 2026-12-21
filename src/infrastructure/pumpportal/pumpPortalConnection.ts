@@ -1,12 +1,13 @@
-import { parsePumpPortalNewToken } from '../../detection/pumpPortalNewTokenParser.js';
-import type { DetectedToken } from '../../shared/detectedToken.js';
 import type { Clock } from '../clock/clock.js';
 import type { Logger } from '../logger/logger.js';
 
 const DEFAULT_URL = 'wss://pumpportal.fun/api/data';
-const SUBSCRIBE_MESSAGE = JSON.stringify({ method: 'subscribeNewToken' });
 const INITIAL_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 60_000;
+const STABLE_CONNECTION_MS = 30_000;
+const OPEN_TIMEOUT_MS = 15_000;
+const IDLE_TIMEOUT_MS = 120_000;
+export const WATCHDOG_INTERVAL_MS = 5_000;
 
 export type PumpPortalSocketEvent =
   | { readonly type: 'open' }
@@ -25,16 +26,16 @@ export type PumpPortalSocket = {
 
 export type ConnectPumpPortal = (url: string) => PumpPortalSocket;
 
-export type PumpPortalSourceConfig = {
+export type PumpPortalConnectionConfig = {
   readonly clock: Clock;
   readonly logger: Logger;
-  readonly idGenerator: () => string;
-  readonly publishToken: (token: DetectedToken) => void;
+  readonly subscribeMessages: readonly string[];
+  readonly onFrame: (raw: string) => void;
   readonly url?: string;
   readonly connect?: ConnectPumpPortal;
 };
 
-export type PumpPortalSource = {
+export type PumpPortalConnection = {
   readonly start: (signal: AbortSignal) => Promise<void>;
 };
 
@@ -59,23 +60,46 @@ const defaultConnect: ConnectPumpPortal = (url) => {
   };
 };
 
-export const createPumpPortalSource = (config: PumpPortalSourceConfig): PumpPortalSource => {
-  const { clock, logger, idGenerator, publishToken } = config;
+export const createPumpPortalConnection = (
+  config: PumpPortalConnectionConfig,
+): PumpPortalConnection => {
+  const { clock, logger, subscribeMessages, onFrame } = config;
   const url = config.url ?? DEFAULT_URL;
   const connect = config.connect ?? defaultConnect;
 
-  const runConnection = (signal: AbortSignal, onMessage: () => void): Promise<void> =>
+  const runConnection = (signal: AbortSignal, onOpen: () => void): Promise<void> =>
     new Promise<void>((resolve, reject) => {
       let settled = false;
       let cleanup = (): void => {};
+      const startedAtMs = clock.monotonicMs();
+      let openedAtMs: number | undefined;
+      let lastActivityMs = startedAtMs;
+      const watchdogStop = new AbortController();
       const socket = connect(url);
 
       const finish = (complete: () => void): void => {
         if (settled) return;
         settled = true;
+        watchdogStop.abort();
         cleanup();
         socket.close();
         complete();
+      };
+
+      const runWatchdog = async (): Promise<void> => {
+        while (!settled) {
+          try {
+            await clock.sleep(WATCHDOG_INTERVAL_MS, { signal: watchdogStop.signal });
+          } catch {
+            return;
+          }
+          const nowMs = clock.monotonicMs();
+          if (openedAtMs === undefined && nowMs - startedAtMs >= OPEN_TIMEOUT_MS) {
+            finish(() => reject(new Error('pumpportal socket did not open in time')));
+          } else if (openedAtMs !== undefined && nowMs - lastActivityMs >= IDLE_TIMEOUT_MS) {
+            finish(() => reject(new Error('pumpportal socket silent for too long')));
+          }
+        }
       };
 
       const onAbort = (): void => finish(resolve);
@@ -83,32 +107,23 @@ export const createPumpPortalSource = (config: PumpPortalSourceConfig): PumpPort
       const listener: PumpPortalListener = (event) => {
         switch (event.type) {
           case 'open':
+            openedAtMs = clock.monotonicMs();
+            lastActivityMs = openedAtMs;
+            onOpen();
             try {
-              socket.send(SUBSCRIBE_MESSAGE);
+              for (const message of subscribeMessages) socket.send(message);
             } catch (err) {
               finish(() => reject(err instanceof Error ? err : new Error('subscribe send failed')));
             }
             break;
-          case 'message': {
-            onMessage();
-            const token = parsePumpPortalNewToken(event.data, {
-              internalId: idGenerator(),
-              detectedAt: clock.now(),
-            });
-            if (token !== null) {
-              logger.info(
-                {
-                  mint: token.mint,
-                  creatorWallet: token.creatorWallet,
-                  initialLiquidityLamports: token.initialLiquidityLamports.toString(),
-                  internalId: token.internalId,
-                },
-                'new token launch detected',
-              );
-              publishToken(token);
+          case 'message':
+            lastActivityMs = clock.monotonicMs();
+            try {
+              onFrame(event.data);
+            } catch (err) {
+              logger.error({ err }, 'pumpportal frame handler threw; frame dropped');
             }
             break;
-          }
           case 'close':
             finish(() => reject(new Error('pumpportal socket closed')));
             break;
@@ -130,18 +145,35 @@ export const createPumpPortalSource = (config: PumpPortalSourceConfig): PumpPort
       socket.on(listener);
       signal.addEventListener('abort', onAbort, { once: true });
       if (signal.aborted) finish(resolve);
+      void runWatchdog();
     });
 
+  let running = false;
+
   const start = async (signal: AbortSignal): Promise<void> => {
+    if (running) throw new Error('pumpportal connection already started');
+    running = true;
+    try {
+      await reconnectUntilAborted(signal);
+    } finally {
+      running = false;
+    }
+  };
+
+  const reconnectUntilAborted = async (signal: AbortSignal): Promise<void> => {
     let backoffMs = INITIAL_BACKOFF_MS;
     while (!signal.aborted) {
+      let openedAtMs: number | undefined;
       try {
         await runConnection(signal, () => {
-          backoffMs = INITIAL_BACKOFF_MS;
+          openedAtMs = clock.monotonicMs();
         });
       } catch (err) {
         if (signal.aborted) return;
-        logger.warn({ err, backoffMs }, 'pumpportal source dropped; reconnecting');
+        if (openedAtMs !== undefined && clock.monotonicMs() - openedAtMs >= STABLE_CONNECTION_MS) {
+          backoffMs = INITIAL_BACKOFF_MS;
+        }
+        logger.warn({ err, backoffMs }, 'pumpportal connection dropped; reconnecting');
         try {
           await clock.sleep(backoffMs, { signal });
         } catch {
