@@ -50,7 +50,11 @@ const absDiff = (a: bigint, b: bigint): bigint => (a > b ? a - b : b - a);
 
 const LAUNCH_RESERVE_GAP = 279_900_000_000_000n;
 const ONE_BILLION_TOKENS_RAW = 1_000_000_000_000_000n;
-const LIVE_FIXTURES = ['standard_untraded', 'standard_traded', 'mayhem_live'];
+const SPL_TOKEN_PROGRAMS = [
+  'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+  'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb',
+];
+const LIVE_FIXTURES = ['standard_untraded', 'standard_traded', 'mayhem_live', 'non_sol_quote_live'];
 const MIGRATED_FIXTURES = ['mayhem_migrated', 'non_sol_quote_migrated'];
 
 const legacyAccount = (length: number): Uint8Array => {
@@ -91,11 +95,11 @@ describe('decodeBondingCurve on real mainnet accounts', () => {
   test.each([
     ...LIVE_FIXTURES,
     ...MIGRATED_FIXTURES,
-  ])('%s mayhem flag agrees with on-chain mint supply', (name) => {
+  ])('%s mayhem flag agrees with on-chain mint supply exceeding one billion', (name) => {
     const state = decodeOk(bytesOf(name));
-    const doubledSupply = referenceOf(name, 'mintSupplyRaw') === 2n * ONE_BILLION_TOKENS_RAW;
+    const supplyAboveOneBillion = referenceOf(name, 'mintSupplyRaw') > ONE_BILLION_TOKENS_RAW;
 
-    expect(state.isMayhemMode).toBe(doubledSupply);
+    expect(state.isMayhemMode).toBe(supplyAboveOneBillion);
   });
 
   test.each(MIGRATED_FIXTURES)('%s is complete with every reserve zeroed', (name) => {
@@ -114,9 +118,21 @@ describe('decodeBondingCurve on real mainnet accounts', () => {
     expect(state.quoteMint).toBe(fixture('non_sol_quote_migrated').reference['expectedQuoteMint']);
   });
 
-  test('SOL-quoted curves carry the default address as quote mint', () => {
+  test.each([
+    'non_sol_quote_live',
+    'non_sol_quote_migrated',
+  ])('%s quote mint is an account of type mint owned by an SPL token program', (name) => {
+    const { quoteMint } = decodeOk(bytesOf(name));
+
+    expect(quoteMint).not.toBe(DEFAULT_ADDRESS);
+    expect(quoteMint).not.toBe(WRAPPED_SOL_MINT);
+    expect(SPL_TOKEN_PROGRAMS).toContain(fixture(name).reference['quoteMintOwner']);
+    expect(fixture(name).reference['quoteMintAccountType']).toBe('mint');
+  });
+
+  test('SOL-quoted curves carry a SOL quote mint', () => {
     for (const name of ['standard_untraded', 'standard_traded', 'mayhem_live', 'mayhem_migrated']) {
-      expect(decodeOk(bytesOf(name)).quoteMint).toBe(DEFAULT_ADDRESS);
+      expect([DEFAULT_ADDRESS, WRAPPED_SOL_MINT]).toContain(decodeOk(bytesOf(name)).quoteMint);
     }
   });
 });
@@ -128,6 +144,7 @@ describe('classifyBondingCurve', () => {
     expect(classifyBondingCurve(decodeOk(bytesOf('mayhem_live')))).toBe('mayhem');
     expect(classifyBondingCurve(decodeOk(bytesOf('mayhem_migrated')))).toBe('mayhem');
     expect(classifyBondingCurve(decodeOk(bytesOf('non_sol_quote_migrated')))).toBe('non_sol_quote');
+    expect(classifyBondingCurve(decodeOk(bytesOf('non_sol_quote_live')))).toBe('non_sol_quote');
   });
 
   test('treats wrapped SOL as SOL', () => {
