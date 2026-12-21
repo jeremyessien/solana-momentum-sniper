@@ -2,7 +2,7 @@
   "name": "moonscout",
   "version": "0.0.0",
   "private": true,
-  "description": "Personal Solana memecoin trading bot \u2014 selectivity over speed",
+  "description": "Personal Solana memecoin trading bot — selectivity over speed",
   "license": "UNLICENSED",
   "type": "module",
   "engines": {
