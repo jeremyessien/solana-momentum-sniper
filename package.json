@@ -28,7 +28,9 @@
     "investigate:pumpfun-race": "tsx --env-file=.env scripts/investigate-pumpfun-create-trade-race.ts",
     "investigate:pumpportal": "tsx scripts/investigate-pumpportal-newtoken.ts",
     "investigate:rugcheck-readiness": "tsx scripts/investigate-rugcheck-readiness.ts",
-    "verify:pumpportal-creator": "tsx --env-file=.env scripts/verify-pumpportal-creator.ts"
+    "verify:pumpportal-creator": "tsx --env-file=.env scripts/verify-pumpportal-creator.ts",
+    "capture:curve-fixtures": "tsx --env-file=.env scripts/capture-curve-fixtures.ts",
+    "verify:curve-decoder-live": "tsx --env-file=.env scripts/verify-curve-decoder-live.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.14",
