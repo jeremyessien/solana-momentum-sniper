@@ -40,8 +40,8 @@ const LIVE = ['standard_untraded', 'standard_traded', 'mayhem_live', 'non_sol_qu
 const MIGRATED = ['mayhem_migrated', 'non_sol_quote_migrated'];
 const INITIAL_REAL = 793_100_000_000_000n;
 
-const progressOf = (realTokenReserves: bigint): unknown =>
-  curveProgressBps({ realTokenReserves }, { initialRealTokenReserves: INITIAL_REAL });
+const progressOf = (realTokenReserves: bigint, isMayhemMode = false): unknown =>
+  curveProgressBps({ realTokenReserves, isMayhemMode }, { initialRealTokenReserves: INITIAL_REAL });
 
 describe('curveProgressBps', () => {
   test.each([
@@ -56,10 +56,11 @@ describe('curveProgressBps', () => {
   });
 
   test.each([
-    ['above the launch amount', INITIAL_REAL + 1n],
-    ['below zero', -1n],
-  ])('refuses real reserves %s instead of returning an out-of-range number', (_, real) => {
-    expect(progressOf(real)).toEqual({
+    ['above the launch amount', INITIAL_REAL + 1n, false],
+    ['below zero', -1n, false],
+    ['below zero on a Mayhem coin', -1n, true],
+  ])('refuses real reserves %s instead of returning an out-of-range number', (_, real, mayhem) => {
+    expect(progressOf(real, mayhem)).toEqual({
       kind: 'err',
       error: {
         kind: 'real_reserves_out_of_range',
@@ -69,8 +70,34 @@ describe('curveProgressBps', () => {
     });
   });
 
+  test.each([
+    ['one raw unit sold in rounds down to -1', INITIAL_REAL + 1n, -1],
+    ['an eighth more than launch is -1250', INITIAL_REAL + INITIAL_REAL / 8n, -1250],
+    [
+      'the 1,188.3M seen on mainnet coin FnxCiNm4 is -4984, floored from -4983.19',
+      1_188_316_926_586_921n,
+      -4984,
+    ],
+  ])('a Mayhem coin can fall below zero: %s', (_, real, expected) => {
+    expect(progressOf(real, true)).toEqual({ kind: 'ok', value: expected });
+  });
+
+  test('a result too large for a safe number is refused rather than rounded', () => {
+    expect(
+      curveProgressBps(
+        { realTokenReserves: 2n ** 64n - 1n, isMayhemMode: true },
+        { initialRealTokenReserves: 1n },
+      ),
+    ).toMatchObject({ kind: 'err', error: { kind: 'real_reserves_out_of_range' } });
+  });
+
   test('refuses zero launch reserves instead of dividing by zero', () => {
-    expect(curveProgressBps({ realTokenReserves: 0n }, { initialRealTokenReserves: 0n })).toEqual({
+    expect(
+      curveProgressBps(
+        { realTokenReserves: 0n, isMayhemMode: false },
+        { initialRealTokenReserves: 0n },
+      ),
+    ).toEqual({
       kind: 'err',
       error: { kind: 'zero_initial_real_token_reserves' },
     });

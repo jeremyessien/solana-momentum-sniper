@@ -17,21 +17,27 @@ export type ReserveInvariant =
   | { readonly kind: 'migrated' }
   | { readonly kind: 'violated'; readonly expectedGap: bigint; readonly observedGap: bigint };
 
+const floorDiv = (numerator: bigint, denominator: bigint): bigint => {
+  const quotient = numerator / denominator;
+  return numerator % denominator !== 0n && numerator < 0n ? quotient - 1n : quotient;
+};
+
 export const curveProgressBps = (
-  state: Pick<BondingCurveState, 'realTokenReserves'>,
+  state: Pick<BondingCurveState, 'realTokenReserves' | 'isMayhemMode'>,
   constants: Pick<LaunchConstants, 'initialRealTokenReserves'>,
 ): Result<number, CurveProgressError> => {
   const initial = constants.initialRealTokenReserves;
   const remaining = state.realTokenReserves;
   if (initial <= 0n) return err({ kind: 'zero_initial_real_token_reserves' });
-  if (remaining < 0n || remaining > initial) {
-    return err({
-      kind: 'real_reserves_out_of_range',
-      realTokenReserves: remaining,
-      initialRealTokenReserves: initial,
-    });
-  }
-  return ok(Number(((initial - remaining) * BASIS_POINTS) / initial));
+  const outOfRange = err({
+    kind: 'real_reserves_out_of_range' as const,
+    realTokenReserves: remaining,
+    initialRealTokenReserves: initial,
+  });
+  if (remaining < 0n || (remaining > initial && !state.isMayhemMode)) return outOfRange;
+  const bps = floorDiv((initial - remaining) * BASIS_POINTS, initial);
+  if (bps < BigInt(Number.MIN_SAFE_INTEGER)) return outOfRange;
+  return ok(Number(bps));
 };
 
 export const checkReserveInvariant = (
