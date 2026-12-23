@@ -1,46 +1,22 @@
+import { isAddress } from '@solana/kit';
 import { z } from 'zod';
-import type { DetectedToken } from '../shared/detectedToken.js';
 
-const LAMPORTS_PER_SOL = 1_000_000_000;
+const solanaAddress = z.string().refine((value) => isAddress(value));
 
 const pumpNewTokenSchema = z.looseObject({
   txType: z.literal('create'),
   pool: z.literal('pump'),
-  mint: z.string().min(1),
-  traderPublicKey: z.string().min(1),
-  vSolInBondingCurve: z.number(),
+  mint: solanaAddress,
+  traderPublicKey: solanaAddress,
 });
 
-export type ParsePumpPortalNewTokenOptions = {
-  readonly internalId: string;
-  readonly detectedAt: Date;
+export type PumpPortalNewToken = {
+  readonly mint: string;
+  readonly creatorWallet: string;
 };
 
-export const parsePumpPortalNewToken = (
-  rawFrame: string,
-  options: ParsePumpPortalNewTokenOptions,
-): DetectedToken | null => {
-  let json: unknown;
-  try {
-    json = JSON.parse(rawFrame);
-  } catch {
-    return null;
-  }
-
-  const parsed = pumpNewTokenSchema.safeParse(json);
+export const parsePumpPortalNewToken = (frame: unknown): PumpPortalNewToken | null => {
+  const parsed = pumpNewTokenSchema.safeParse(frame);
   if (!parsed.success) return null;
-
-  const { mint, traderPublicKey, vSolInBondingCurve } = parsed.data;
-  if (vSolInBondingCurve < 0) return null;
-  const lamports = Math.round(vSolInBondingCurve * LAMPORTS_PER_SOL);
-  if (!Number.isSafeInteger(lamports)) return null;
-
-  return {
-    internalId: options.internalId,
-    mint,
-    launchpad: 'pumpfun',
-    creatorWallet: traderPublicKey,
-    initialLiquidityLamports: BigInt(lamports),
-    detectedAt: options.detectedAt,
-  };
+  return { mint: parsed.data.mint, creatorWallet: parsed.data.traderPublicKey };
 };
