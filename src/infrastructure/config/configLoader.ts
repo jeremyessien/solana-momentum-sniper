@@ -12,11 +12,8 @@ const ConfigSchema = z.object({
     .string()
     .min(1, 'TELEGRAM_USER_ID_WHITELIST is required')
     .transform((raw, ctx) => {
-      const ids = raw
-        .split(',')
-        .map((part) => part.trim())
-        .filter(Boolean);
-      if (ids.length === 0) {
+      const slots = raw.split(',').map((part) => part.trim());
+      if (slots.every((slot) => slot === '')) {
         ctx.addIssue({
           code: 'custom',
           message: 'must contain at least one user ID',
@@ -24,8 +21,9 @@ const ConfigSchema = z.object({
         return z.NEVER;
       }
       const parsed: number[] = [];
-      for (const [index, id] of ids.entries()) {
-        const n = /^[0-9]+$/.test(id) ? Number(id) : Number.NaN;
+      for (const [index, id] of slots.entries()) {
+        if (id === '') continue;
+        const n = /^[1-9][0-9]*$/.test(id) ? Number(id) : Number.NaN;
         if (!Number.isSafeInteger(n) || n <= 0) {
           ctx.addIssue({
             code: 'custom',
