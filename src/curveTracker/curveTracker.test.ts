@@ -8,6 +8,7 @@ import type { SubscribeOutcome } from '../infrastructure/solana/accountSubscript
 import type { LaunchDetected } from '../shared/launchDetected.js';
 import { curveAddressOf } from './curveAddress.js';
 import {
+  type CurveSnapshotObserved,
   type CurveTrackerEvent,
   createCurveTracker,
   type FetchedAccount,
@@ -47,6 +48,8 @@ const setup = (
     capacity?: number;
     accounts?: (addresses: readonly string[]) => Map<string, FetchedAccount>;
     failFetch?: boolean;
+    hangFetchAfter?: number;
+    throwOnceOn?: (snapshot: CurveSnapshotObserved) => boolean;
   } = {},
 ) => {
   let nowMs = 0;
@@ -54,6 +57,7 @@ const setup = (
   const subscribed: string[] = [];
   const unsubscribed: string[] = [];
   const fetchCalls: string[][] = [];
+  let thrown = false;
   const sweepWaiters = new Set<() => void>();
 
   const clock: Clock = {
@@ -89,9 +93,18 @@ const setup = (
     fetchAccounts: async (addresses) => {
       fetchCalls.push([...addresses]);
       if (options.failFetch === true) throw new Error('rpc down');
+      if (options.hangFetchAfter !== undefined && fetchCalls.length > options.hangFetchAfter) {
+        return new Promise<Map<string, FetchedAccount>>(() => {});
+      }
       return options.accounts?.(addresses) ?? new Map();
     },
-    emit: (event) => events.push(event),
+    emit: (event) => {
+      if (event.type === 'snapshot' && !thrown && options.throwOnceOn?.(event.snapshot)) {
+        thrown = true;
+        throw new Error('consumer');
+      }
+      events.push(event);
+    },
   });
 
   const controller = new AbortController();
@@ -211,7 +224,7 @@ describe('tracking a launch', () => {
     const harness = setup({ failFetch: true });
     await harness.tracker.track(launchOf(fixture('standard_traded').mint));
 
-    expect(harness.tracker.stats().fetchFailures).toBe(1);
+    expect(harness.tracker.stats().readFailures).toBe(1);
     await harness.stop();
   });
 });
@@ -351,6 +364,134 @@ describe('after a reconnect', () => {
     await flush();
 
     expect(harness.snapshots().map((s) => s.source)).toEqual(['initial_read', 'backfill']);
+    await harness.stop();
+  });
+});
+
+describe('shutdown and failure paths', () => {
+  test('a launch still being set up when tracking stops is never subscribed', async () => {
+    const harness = setup();
+    const pending = harness.tracker.track(launchOf(fixture('standard_traded').mint));
+    await harness.stop();
+    await pending;
+
+    expect(harness.subscribed).toEqual([]);
+    expect(harness.tracker.stats().tracking).toBe(0);
+  });
+
+  test('a launch after tracking stopped is ignored', async () => {
+    const harness = setup();
+    await harness.stop();
+    await harness.tracker.track(launchOf(fixture('standard_traded').mint));
+
+    expect(harness.subscribed).toEqual([]);
+  });
+
+  test('stopping unsubscribes every coin it ends', async () => {
+    const harness = setup();
+    await harness.tracker.track(launchOf(fixture('standard_traded').mint));
+    await harness.stop();
+
+    expect(harness.unsubscribed).toEqual([fixture('standard_traded').curveAddress]);
+  });
+
+  test('a subscribe failure unsubscribes and is counted', async () => {
+    const harness = setup();
+    await harness.tracker.track(launchOf(fixture('mayhem_live').mint));
+    harness.tracker.handle({
+      type: 'subscribe_failed',
+      address: fixture('mayhem_live').curveAddress,
+      reason: 'rate limited',
+    });
+
+    expect(harness.unsubscribed).toEqual([fixture('mayhem_live').curveAddress]);
+    expect(harness.tracker.stats().subscribeFailures).toBe(1);
+    await harness.stop();
+  });
+
+  test('a migrated curve seen on the first read ends tracking at once', async () => {
+    const migrated = fixture('mayhem_migrated');
+    const harness = setup({
+      accounts: () =>
+        new Map([[migrated.curveAddress, { slot: 7n, dataBase64: migrated.dataBase64 }]]),
+    });
+    await harness.tracker.track(launchOf(migrated.mint));
+
+    expect(harness.ended()).toEqual([
+      expect.objectContaining({ reason: 'migrated', snapshots: 1 }),
+    ]);
+    await harness.stop();
+  });
+
+  test('a backfill older than the last notification is dropped', async () => {
+    const live = fixture('standard_traded');
+    const harness = setup({
+      accounts: () => new Map([[live.curveAddress, { slot: 9n, dataBase64: live.dataBase64 }]]),
+    });
+    await harness.tracker.track(launchOf(live.mint));
+    notifyWith(harness, 'standard_traded', 20n);
+    harness.tracker.handle({ type: 'resubscribed', addresses: [live.curveAddress] });
+    await flush();
+
+    expect(harness.snapshots().map((s) => [s.slot, s.source])).toEqual([
+      [9n, 'initial_read'],
+      [20n, 'notification'],
+    ]);
+    await harness.stop();
+  });
+
+  test('a failed read still uses up one of the retries', async () => {
+    const harness = setup({ failFetch: true });
+    await harness.tracker.track(launchOf(fixture('standard_untraded').mint));
+    for (let i = 0; i < 5; i += 1) await harness.sweep();
+
+    expect(harness.fetchCalls).toHaveLength(4);
+    expect(harness.tracker.stats().readFailures).toBe(4);
+    await harness.stop();
+  });
+
+  test('a read that never returns does not stop later sweeps from ending coins', async () => {
+    const harness = setup({ hangFetchAfter: 1 });
+    await harness.tracker.track(launchOf(fixture('standard_untraded').mint));
+    await harness.sweep();
+    harness.advance(TRACKING_WINDOW_MS);
+    await harness.sweep();
+
+    expect(harness.ended()).toEqual([expect.objectContaining({ reason: 'window_elapsed' })]);
+    await harness.stop();
+  });
+
+  test('a consumer that throws is counted and does not cut the rest of a backfill short', async () => {
+    const one = fixture('standard_traded');
+    const two = fixture('mayhem_live');
+    let slot = 0n;
+    const harness = setup({
+      throwOnceOn: (snapshot) => snapshot.source === 'backfill',
+      accounts: (addresses) => {
+        slot += 1n;
+        return new Map(addresses.map((a) => [a, { slot, dataBase64: one.dataBase64 }]));
+      },
+    });
+    await harness.tracker.track(launchOf(one.mint));
+    await harness.tracker.track(launchOf(two.mint));
+    harness.tracker.handle({
+      type: 'resubscribed',
+      addresses: [one.curveAddress, two.curveAddress],
+    });
+    await flush();
+
+    expect(harness.tracker.stats().readFailures).toBe(1);
+    expect(harness.snapshots().filter((s) => s.source === 'backfill')).toHaveLength(1);
+    expect(harness.snapshots().filter((s) => s.source === 'initial_read')).toHaveLength(2);
+    await harness.stop();
+  });
+
+  test('a migrated curve still ends tracking when the consumer throws on its snapshot', async () => {
+    const harness = setup({ throwOnceOn: () => true });
+    await harness.tracker.track(launchOf(fixture('mayhem_migrated').mint));
+    expect(() => notifyWith(harness, 'mayhem_migrated', 50n)).toThrow('consumer');
+
+    expect(harness.ended()).toEqual([expect.objectContaining({ reason: 'migrated' })]);
     await harness.stop();
   });
 });

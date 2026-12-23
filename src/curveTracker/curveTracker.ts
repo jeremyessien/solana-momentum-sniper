@@ -50,6 +50,7 @@ export type CurveSubscriptions = {
 
 export type FetchedAccount = { readonly slot: bigint; readonly dataBase64: string | null };
 
+// Must time out on its own: a read that never settles holds up that coin's first read.
 export type FetchCurveAccounts = (
   addresses: readonly string[],
 ) => Promise<ReadonlyMap<string, FetchedAccount>>;
@@ -58,7 +59,8 @@ export type CurveTrackerStats = {
   readonly tracking: number;
   readonly decodeFailures: number;
   readonly refusedAtCapacity: number;
-  readonly fetchFailures: number;
+  readonly subscribeFailures: number;
+  readonly readFailures: number;
 };
 
 export type CurveTrackerConfig = {
@@ -93,7 +95,9 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
   const trackedMints = new Set<string>();
   let decodeFailures = 0;
   let refusedAtCapacity = 0;
-  let fetchFailures = 0;
+  let subscribeFailures = 0;
+  let readFailures = 0;
+  let stopped = false;
 
   const end = (curve: TrackedCurve, reason: CurveTrackingEndReason): void => {
     if (byCurve.get(curve.curveAddress) !== curve) return;
@@ -129,18 +133,21 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
     }
     curve.lastSlot = slot;
     curve.snapshots += 1;
-    emit({
-      type: 'snapshot',
-      snapshot: {
-        mint: curve.mint,
-        curveAddress,
-        slot,
-        observedAt: clock.now(),
-        source,
-        state: decoded.value,
-      },
-    });
-    if (isMigrated(decoded.value)) end(curve, 'migrated');
+    try {
+      emit({
+        type: 'snapshot',
+        snapshot: {
+          mint: curve.mint,
+          curveAddress,
+          slot,
+          observedAt: clock.now(),
+          source,
+          state: decoded.value,
+        },
+      });
+    } finally {
+      if (isMigrated(decoded.value)) end(curve, 'migrated');
+    }
   };
 
   const readAccounts = async (
@@ -153,14 +160,25 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
       try {
         accounts = await fetchAccounts(batch);
       } catch {
-        fetchFailures += 1;
+        readFailures += 1;
         continue;
       }
       for (const address of batch) {
         const account = accounts.get(address);
-        if (account !== undefined) accept(address, account.slot, account.dataBase64, source);
+        if (account === undefined) continue;
+        try {
+          accept(address, account.slot, account.dataBase64, source);
+        } catch {
+          readFailures += 1;
+        }
       }
     }
+  };
+
+  const readInBackground = (addresses: readonly string[], source: 'initial_read' | 'backfill') => {
+    readAccounts(addresses, source).catch(() => {
+      readFailures += 1;
+    });
   };
 
   const track = async (launch: LaunchDetected): Promise<void> => {
@@ -172,6 +190,10 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
     } catch (err) {
       trackedMints.delete(launch.mint);
       throw err;
+    }
+    if (stopped) {
+      trackedMints.delete(launch.mint);
+      return;
     }
     const curve: TrackedCurve = {
       mint: launch.mint,
@@ -193,7 +215,7 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
     await readAccounts([curveAddress], 'initial_read');
   };
 
-  const sweep = async (): Promise<void> => {
+  const sweep = (): void => {
     const nowMs = clock.monotonicMs();
     const retries: string[] = [];
     for (const curve of [...byCurve.values()]) {
@@ -204,7 +226,7 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
         retries.push(curve.curveAddress);
       }
     }
-    if (retries.length > 0) await readAccounts(retries, 'initial_read');
+    if (retries.length > 0) readInBackground(retries, 'initial_read');
   };
 
   const handle = (event: AccountSubscriptionEvent): void => {
@@ -214,12 +236,14 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
         break;
       case 'resubscribed': {
         const tracked = event.addresses.filter((address) => byCurve.has(address));
-        if (tracked.length > 0) void readAccounts(tracked, 'backfill');
+        if (tracked.length > 0) readInBackground(tracked, 'backfill');
         break;
       }
       case 'subscribe_failed': {
         const curve = byCurve.get(event.address);
-        if (curve !== undefined) end(curve, 'subscribe_failed');
+        if (curve === undefined) break;
+        subscribeFailures += 1;
+        end(curve, 'subscribe_failed');
         break;
       }
     }
@@ -232,8 +256,9 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
       } catch {
         break;
       }
-      await sweep();
+      sweep();
     }
+    stopped = true;
     for (const curve of [...byCurve.values()]) end(curve, 'stopped');
   };
 
@@ -241,6 +266,12 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
     track,
     handle,
     start,
-    stats: () => ({ tracking: byCurve.size, decodeFailures, refusedAtCapacity, fetchFailures }),
+    stats: () => ({
+      tracking: byCurve.size,
+      decodeFailures,
+      refusedAtCapacity,
+      subscribeFailures,
+      readFailures,
+    }),
   };
 };

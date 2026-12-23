@@ -9,8 +9,8 @@ const HEARTBEAT_INTERVAL_MS = 30_000;
 const HEARTBEAT_TIMEOUT_MS = 15_000;
 export const WATCHDOG_INTERVAL_MS = 5_000;
 
-// Helius ignores `ping`. An unsubscribe with an id no subscription can have is always answered
-// with "Invalid params", so its reply proves the connection is alive without touching any state.
+// Helius ignores `ping`. An unsubscribe with an id no subscription can have still gets a reply
+// (an error, or `false`), which proves the connection is alive without touching any state.
 const HEARTBEAT_PARAMS = [-1];
 
 export type RpcSocketEvent =
@@ -66,7 +66,7 @@ type LiveSocket = {
   readonly addressBySubscriptionId: Map<number, string>;
 };
 
-const defaultConnect: ConnectRpcSocket = (url) => {
+export const connectWebSocket: ConnectRpcSocket = (url) => {
   const ws = new WebSocket(url);
   const listeners = new Set<RpcSocketListener>();
   const emit = (event: RpcSocketEvent): void => {
@@ -110,7 +110,7 @@ export const createAccountSubscriptionConnection = (
   config: AccountSubscriptionConnectionConfig,
 ): AccountSubscriptionConnection => {
   const { clock, logger, url, maxSubscriptions, onEvent } = config;
-  const connect = config.connect ?? defaultConnect;
+  const connect = config.connect ?? connectWebSocket;
   const wanted = new Set<string>();
   let live: LiveSocket | undefined;
   let nextRequestId = 1;
@@ -142,6 +142,7 @@ export const createAccountSubscriptionConnection = (
     socket.pendingSubscribes.delete(id);
     const subscriptionId = message.result;
     if (typeof subscriptionId !== 'number' || !Number.isSafeInteger(subscriptionId)) {
+      if (socket.subscriptionIdByAddress.has(address)) return;
       const reason =
         typeof message.error?.message === 'string' ? message.error.message : 'no subscription id';
       if (wanted.delete(address)) onEvent({ type: 'subscribe_failed', address, reason });
@@ -313,14 +314,23 @@ export const createAccountSubscriptionConnection = (
 
   const reconnectUntilAborted = async (signal: AbortSignal): Promise<void> => {
     let backoffMs = INITIAL_BACKOFF_MS;
+    let droppedAtMs: number | undefined;
     while (!signal.aborted) {
       let openedAtMs: number | undefined;
       try {
         await runConnection(signal, () => {
           openedAtMs = clock.monotonicMs();
+          if (droppedAtMs !== undefined) {
+            logger.info(
+              { gapMs: openedAtMs - droppedAtMs, resubscribing: wanted.size },
+              'rpc subscription connection restored',
+            );
+            droppedAtMs = undefined;
+          }
         });
       } catch (err) {
         if (signal.aborted) return;
+        droppedAtMs ??= clock.monotonicMs();
         if (openedAtMs !== undefined && clock.monotonicMs() - openedAtMs >= STABLE_CONNECTION_MS) {
           backoffMs = INITIAL_BACKOFF_MS;
         }

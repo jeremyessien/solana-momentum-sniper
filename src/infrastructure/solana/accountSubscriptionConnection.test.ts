@@ -85,7 +85,7 @@ const setup = (options: { maxSubscriptions?: number; failSend?: boolean } = {}) 
   const connection = createAccountSubscriptionConnection({
     clock,
     logger: createLogger(
-      { level: 'warn', isDevelopment: false },
+      { level: 'info', isDevelopment: false },
       { write: (line: string) => logLines.push(line) },
     ),
     url: 'wss://example.invalid/',
@@ -254,6 +254,49 @@ describe('subscribing', () => {
 });
 
 describe('unsubscribing never leaks a subscription', () => {
+  test('an error for a repeat request does not undo a subscription that already succeeded', async () => {
+    const harness = setup();
+    await openWith(harness, CURVE_A);
+    const first = harness.subscribeRequestFor(0, CURVE_A);
+    harness.connection.unsubscribe(CURVE_A);
+    harness.connection.subscribe(CURVE_A);
+    const second = harness
+      .socket(0)
+      .requests()
+      .filter((r) => r.method === 'accountSubscribe')
+      .at(-1);
+    harness.socket(0).reply(first.id, { result: 11 });
+    harness.socket(0).reply(second?.id ?? -1, { error: { message: 'rate limited' } });
+
+    expect(harness.events.filter((e) => e.type === 'subscribe_failed')).toHaveLength(0);
+    expect(harness.connection.subscribedCount()).toBe(1);
+    harness.connection.unsubscribe(CURVE_A);
+    expect(harness.socket(0).requests().at(-1)).toMatchObject({
+      method: 'accountUnsubscribe',
+      params: [11],
+    });
+    await harness.stop();
+  });
+
+  test('an account dropped while disconnected is not subscribed again on reconnect', async () => {
+    const harness = setup();
+    await openWith(harness, CURVE_A, CURVE_B);
+    harness.socket(0).emit({ type: 'close' });
+    await flush();
+    harness.connection.unsubscribe(CURVE_A);
+    await flush();
+    harness.socket(1).emit({ type: 'open' });
+    await flush();
+
+    expect(
+      harness
+        .socket(1)
+        .requests()
+        .map((r) => r.params[0]),
+    ).toEqual([CURVE_B]);
+    await harness.stop();
+  });
+
   test('after the reply, it unsubscribes the server id and drops later notifications', async () => {
     const harness = setup();
     await openWith(harness, CURVE_A);
@@ -328,6 +371,32 @@ describe('reconnecting', () => {
         .map((r) => r.params[0]),
     ).toEqual([CURVE_A, CURVE_B]);
     expect(harness.events.at(-1)).toEqual({ type: 'resubscribed', addresses: [CURVE_A, CURVE_B] });
+    await harness.stop();
+  });
+
+  test('a restored connection logs how long it was down and how much it resubscribes', async () => {
+    const harness = setup();
+    await openWith(harness, CURVE_A, CURVE_B);
+    harness.advance(10_000);
+    harness.socket(0).emit({ type: 'close' });
+    await flush();
+    harness.advance(2_500);
+    await flush();
+    harness.socket(1).emit({ type: 'open' });
+    await flush();
+
+    const restored = harness.logLines
+      .map((line) => JSON.parse(line) as { msg?: string; gapMs?: number; resubscribing?: number })
+      .filter((entry) => entry.msg === 'rpc subscription connection restored');
+    expect(restored).toEqual([expect.objectContaining({ gapMs: 2_500, resubscribing: 2 })]);
+    await harness.stop();
+  });
+
+  test('the first connection is not logged as restored', async () => {
+    const harness = setup();
+    await openWith(harness, CURVE_A);
+
+    expect(harness.logLines.some((line) => line.includes('connection restored'))).toBe(false);
     await harness.stop();
   });
 

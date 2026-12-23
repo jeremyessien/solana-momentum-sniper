@@ -1,6 +1,7 @@
 import { address, getAddressEncoder, getProgramDerivedAddress } from '@solana/kit';
+import { PUMP_FUN_PROGRAM_ID } from '../shared/launchpadPrograms.js';
 
-const PUMP_PROGRAM = address('6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P');
+const PUMP_PROGRAM = address(PUMP_FUN_PROGRAM_ID);
 const BONDING_CURVE_SEED = new TextEncoder().encode('bonding-curve');
 const addressEncoder = getAddressEncoder();
 

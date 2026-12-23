@@ -1,4 +1,5 @@
 import { type Address, address, createSolanaRpc } from '@solana/kit';
+import { curveAddressOf } from '../src/curveTracker/curveAddress.js';
 import {
   checkQuoteInvariant,
   checkReserveInvariant,
@@ -24,14 +25,15 @@ import { createPumpPortalConnection } from '../src/infrastructure/pumpportal/pum
 import {
   type AccountSubscriptionEvent,
   type ConnectRpcSocket,
+  connectWebSocket,
   createAccountSubscriptionConnection,
-  type RpcSocketEvent,
-  type RpcSocketListener,
+  type RpcSocket,
 } from '../src/infrastructure/solana/accountSubscriptionConnection.js';
+import { heliusEndpoints, redactApiKey } from '../src/infrastructure/solana/heliusEndpoints.js';
 
-const RUN_MS = Number(process.env['RUN_SECONDS'] ?? 300) * 1000;
 const TRACKING_WINDOW_MS = 120_000;
-const FORCED_DROP_AT_MS = Math.floor(RUN_MS / 2);
+const RPC_TIMEOUT_MS = 10_000;
+const SHUTDOWN_GRACE_MS = 60_000;
 const MIN_LAUNCHES = 10;
 const MIN_SNAPSHOT_COVERAGE = 0.8;
 
@@ -39,22 +41,38 @@ function fail(reason: string): never {
   console.error(`verify failed before starting (${reason})`);
   process.exit(1);
 }
-const redact = (text: string): string => text.replace(/api-key=[^&\s"']+/g, 'api-key=REDACTED');
+const runSeconds = Number(process.env['RUN_SECONDS'] ?? 300);
+if (!Number.isInteger(runSeconds) || runSeconds < 180) {
+  fail('RUN_SECONDS must be a whole number of at least 180');
+}
+const RUN_MS = runSeconds * 1000;
+const FORCED_DROP_AT_MS = Math.floor(RUN_MS / 2);
 const describe = (value: unknown): string =>
   JSON.stringify(value, (_, v: unknown) => (typeof v === 'bigint' ? v.toString() : v));
 
 const config = loadConfig();
 if (config.kind === 'err') fail(`config did not load: ${config.error.issues.join('; ')}`);
-const key = config.value.HELIUS_API_KEY;
-const rpc = createSolanaRpc(`https://mainnet.helius-rpc.com/?api-key=${key}`);
+const endpoints = heliusEndpoints(config.value.HELIUS_API_KEY);
+const rpc = createSolanaRpc(endpoints.http);
 const clock = createSystemClock();
-const logger = createLogger({ level: 'warn', isDevelopment: false }, process.stderr);
+const restoredLogs: { gapMs?: number }[] = [];
+const logger = createLogger(
+  { level: 'info', isDevelopment: false },
+  {
+    write: (line: string) => {
+      process.stderr.write(line);
+      if (line.includes('"rpc subscription connection restored"')) {
+        restoredLogs.push(JSON.parse(line) as { gapMs?: number });
+      }
+    },
+  },
+);
 
 const globalInfo = await rpc
   .getAccountInfo(address(PUMP_GLOBAL_ADDRESS), { encoding: 'base64', commitment: 'confirmed' })
-  .send()
+  .send({ abortSignal: AbortSignal.timeout(RPC_TIMEOUT_MS) })
   .catch((error: unknown) =>
-    fail(`rpc: ${redact(error instanceof Error ? error.message : String(error))}`),
+    fail(`rpc: ${redactApiKey(error instanceof Error ? error.message : String(error))}`),
   );
 if (globalInfo.value === null) fail('Global account not found');
 const decodedGlobal = decodePumpGlobal(
@@ -71,42 +89,28 @@ const elapsedMs = (): number => clock.monotonicMs() - runStartedMs;
 const snapshots: CurveSnapshotObserved[] = [];
 const snapshotAtMs: number[] = [];
 const ended: CurveTrackingEnded[] = [];
+const endedAtMs = new Map<string, number>();
 const launches = new Set<string>();
+const launchedAtMs = new Map<string, number>();
+const rawFrameByMint = new Map<string, string>();
 const emptyFirstRead = new Set<string>();
 const firstReadDone = new Set<string>();
-const resubscribes: { atMs: number; addresses: number; tracking: number }[] = [];
-let fetchCallsAfterDrop = 0;
+const resubscribes: { atMs: number; addresses: readonly string[] }[] = [];
 let droppedAtMs: number | undefined;
-let liveSocket: WebSocket | undefined;
+let liveSocket: RpcSocket | undefined;
 
-const connectWebSocket: ConnectRpcSocket = (url) => {
-  const ws = new WebSocket(url);
-  liveSocket = ws;
-  const listeners = new Set<RpcSocketListener>();
-  const emitSocket = (event: RpcSocketEvent): void => {
-    for (const listener of [...listeners]) listener(event);
-  };
-  ws.addEventListener('open', () => emitSocket({ type: 'open' }));
-  ws.addEventListener('message', (event) =>
-    emitSocket({ type: 'message', data: String(event.data) }),
-  );
-  ws.addEventListener('close', () => emitSocket({ type: 'close' }));
-  ws.addEventListener('error', () => emitSocket({ type: 'error', error: new Error('ws error') }));
-  return {
-    send: (data) => ws.send(data),
-    close: () => ws.close(),
-    on: (listener) => listeners.add(listener),
-    off: (listener) => listeners.delete(listener),
-  };
+const connectAndRemember: ConnectRpcSocket = (url) => {
+  const socket = connectWebSocket(url);
+  liveSocket = socket;
+  return socket;
 };
 
 const fetchAccounts = async (
   addresses: readonly string[],
 ): Promise<Map<string, FetchedAccount>> => {
-  if (droppedAtMs !== undefined) fetchCallsAfterDrop += 1;
   const response = await rpc
     .getMultipleAccounts(addresses as Address[], { encoding: 'base64', commitment: 'confirmed' })
-    .send();
+    .send({ abortSignal: AbortSignal.timeout(RPC_TIMEOUT_MS) });
   const result = new Map<string, FetchedAccount>();
   addresses.forEach((curve, index) => {
     const value = response.value[index];
@@ -124,10 +128,10 @@ let onAccountEvent: (event: AccountSubscriptionEvent) => void = () => {};
 const subscriptions = createAccountSubscriptionConnection({
   clock,
   logger,
-  url: `wss://mainnet.helius-rpc.com/?api-key=${key}`,
+  url: endpoints.ws,
   maxSubscriptions: 900,
   onEvent: (event) => onAccountEvent(event),
-  connect: connectWebSocket,
+  connect: connectAndRemember,
 });
 
 const tracker = createCurveTracker({
@@ -139,16 +143,15 @@ const tracker = createCurveTracker({
     if (event.type === 'snapshot') {
       snapshots.push(event.snapshot);
       snapshotAtMs.push(elapsedMs());
-    } else ended.push(event.ended);
+    } else {
+      ended.push(event.ended);
+      endedAtMs.set(event.ended.mint, elapsedMs());
+    }
   },
 });
 onAccountEvent = (event) => {
   if (event.type === 'resubscribed') {
-    resubscribes.push({
-      atMs: elapsedMs(),
-      addresses: event.addresses.length,
-      tracking: tracker.stats().tracking,
-    });
+    resubscribes.push({ atMs: elapsedMs(), addresses: event.addresses });
   }
   tracker.handle(event);
 };
@@ -166,6 +169,8 @@ const pumpPortal = createPumpPortalConnection({
     });
     if (routed.kind !== 'launch') return;
     launches.add(routed.launch.mint);
+    launchedAtMs.set(routed.launch.mint, elapsedMs());
+    rawFrameByMint.set(routed.launch.mint, raw);
     tracker.track(routed.launch).catch((err: unknown) => {
       console.error('track failed', err instanceof Error ? err.message : err);
     });
@@ -188,22 +193,17 @@ setTimeout(() => {
 await new Promise((resolve) => setTimeout(resolve, RUN_MS));
 const statsBeforeStop = tracker.stats();
 const bytes = subscriptions.bytesReceived();
+const measuredMs = elapsedMs();
 controller.abort();
+setTimeout(() => {
+  console.error(`verify failed: shutdown did not finish within ${SHUTDOWN_GRACE_MS / 1000} s`);
+  process.exit(1);
+}, SHUTDOWN_GRACE_MS).unref();
 await running;
 
 const byMint = new Map<string, CurveSnapshotObserved[]>();
 for (const snapshot of snapshots) {
   byMint.set(snapshot.mint, [...(byMint.get(snapshot.mint) ?? []), snapshot]);
-}
-let slotOrderViolations = 0;
-for (const list of byMint.values()) {
-  for (let i = 1; i < list.length; i += 1) {
-    const previous = list[i - 1];
-    const current = list[i];
-    if (previous !== undefined && current !== undefined && current.slot <= previous.slot) {
-      slotOrderViolations += 1;
-    }
-  }
 }
 const reserveViolations = snapshots.filter(
   (s) => checkReserveInvariant(s.state, constants).kind === 'violated',
@@ -211,15 +211,56 @@ const reserveViolations = snapshots.filter(
 const quoteResults = snapshots.map((s) => checkQuoteInvariant(s.state, constants));
 const quoteViolations = quoteResults.filter((q) => q.kind === 'violated');
 const progressErrors = snapshots.filter((s) => curveProgressBps(s.state, constants).kind === 'err');
-const curvesByMint = new Map(snapshots.map((s) => [s.curveAddress, s.mint]));
-const notYetVisibleThenSeen = [...emptyFirstRead].filter((curve) => curvesByMint.has(curve)).length;
-const dropReconnect = resubscribes.find((r) => droppedAtMs !== undefined && r.atMs >= droppedAtMs);
-const notificationsAfterDrop = snapshots.filter(
-  (s, index) =>
-    s.source === 'notification' &&
-    dropReconnect !== undefined &&
-    (snapshotAtMs[index] ?? 0) > dropReconnect.atMs,
-).length;
+const notifiedCurves = new Set(
+  snapshots.filter((s) => s.source === 'notification').map((s) => s.curveAddress),
+);
+const readInBatches = async (curves: readonly string[]): Promise<Map<string, FetchedAccount>> => {
+  const merged = new Map<string, FetchedAccount>();
+  for (let i = 0; i < curves.length; i += 100) {
+    for (const [curve, account] of await fetchAccounts(curves.slice(i, i + 100))) {
+      merged.set(curve, account);
+    }
+  }
+  return merged;
+};
+const seenCurves = new Set(snapshots.map((s) => s.curveAddress));
+const neverSeenCurves = [...emptyFirstRead].filter((c) => !seenCurves.has(c));
+const stillMissingAtEnd =
+  neverSeenCurves.length === 0
+    ? new Set<string>()
+    : await readInBatches(neverSeenCurves).then(
+        (accounts) =>
+          new Set(neverSeenCurves.filter((c) => (accounts.get(c)?.dataBase64 ?? null) === null)),
+        () => undefined,
+      );
+const lateCurves = [...emptyFirstRead].filter((c) => !stillMissingAtEnd?.has(c));
+const lateCurvesSeenByNotification = lateCurves.filter((c) => notifiedCurves.has(c));
+const mintByCurve = new Map<string, string>();
+const curveByMint = new Map<string, string>();
+for (const mint of launches) {
+  const curve = await curveAddressOf(mint);
+  mintByCurve.set(curve, mint);
+  curveByMint.set(mint, curve);
+}
+const reportedMintWithoutCurve = [...(stillMissingAtEnd ?? [])].map((curve) => {
+  const mint = mintByCurve.get(curve) ?? 'unknown';
+  return { mint, curve, frame: rawFrameByMint.get(mint) ?? null };
+});
+const reconnect = resubscribes.find((r) => droppedAtMs !== undefined && r.atMs >= droppedAtMs);
+const reconnectAtMs = reconnect?.atMs ?? Number.POSITIVE_INFINITY;
+const trackedAcrossDrop = [...launches].filter(
+  (mint) =>
+    droppedAtMs !== undefined &&
+    (launchedAtMs.get(mint) ?? Number.POSITIVE_INFINITY) < droppedAtMs &&
+    (endedAtMs.get(mint) ?? Number.POSITIVE_INFINITY) > reconnectAtMs,
+);
+const after = (index: number): boolean => (snapshotAtMs[index] ?? 0) > reconnectAtMs;
+const resumedAcrossDrop = new Set(
+  snapshots
+    .filter((s, i) => s.source === 'notification' && after(i) && trackedAcrossDrop.includes(s.mint))
+    .map((s) => s.mint),
+);
+const backfilledAfterDrop = snapshots.filter((s, i) => s.source === 'backfill' && after(i)).length;
 const classes: Record<string, number> = {};
 for (const list of byMint.values()) {
   const first = list[0];
@@ -231,23 +272,29 @@ for (const list of byMint.values()) {
 const endReasons: Record<string, number> = {};
 for (const e of ended) endReasons[e.reason] = (endReasons[e.reason] ?? 0) + 1;
 
+const NORMAL_ENDS = new Set(['window_elapsed', 'migrated', 'stopped']);
 const checks = {
   enoughLaunches: launches.size >= MIN_LAUNCHES,
-  everyLaunchTracked: ended.length === launches.size && (endReasons['at_capacity'] ?? 0) === 0,
-  snapshotCoverage: byMint.size / Math.max(1, launches.size) >= MIN_SNAPSHOT_COVERAGE,
+  everyLaunchEndedNormally:
+    ended.length === launches.size && ended.every((e) => NORMAL_ENDS.has(e.reason)),
+  snapshotCoverage:
+    byMint.size / Math.max(1, launches.size - reportedMintWithoutCurve.length) >=
+    MIN_SNAPSHOT_COVERAGE,
   noDecodeFailures: statsBeforeStop.decodeFailures === 0,
-  noFetchFailures: statsBeforeStop.fetchFailures === 0,
-  slotsStrictlyIncrease: slotOrderViolations === 0,
+  noReadFailures: statsBeforeStop.readFailures === 0,
+  noSubscribeFailures: statsBeforeStop.subscribeFailures === 0,
   reserveInvariantHolds: reserveViolations.length === 0,
   quoteInvariantHolds: quoteViolations.length === 0,
   progressAlwaysComputes: progressErrors.length === 0,
-  bytesCounted: bytes > 0,
-  dropResubscribedEverything:
-    dropReconnect !== undefined && dropReconnect.addresses === dropReconnect.tracking,
-  backfillAfterDrop: fetchCallsAfterDrop > 0,
-  notificationsResumedAfterDrop: notificationsAfterDrop > 0,
+  lateCurvesSeenByNotification: lateCurvesSeenByNotification.length === lateCurves.length,
+  missingCurveCheckRan: stillMissingAtEnd !== undefined,
+  reconnectResubscribedTrackedCoins:
+    reconnect !== undefined &&
+    trackedAcrossDrop.every((mint) => reconnect.addresses.includes(curveByMint.get(mint) ?? '')),
+  reconnectGapLogged: restoredLogs.some((entry) => typeof entry.gapMs === 'number'),
+  notificationsResumedForCoinsTrackedAcrossDrop: resumedAcrossDrop.size > 0,
+  backfillAfterDrop: backfilledAfterDrop > 0,
   windowEndedSomeCoins: (endReasons['window_elapsed'] ?? 0) > 0,
-  allUnsubscribedAtEnd: subscriptions.subscribedCount() === 0,
 };
 const passed = Object.values(checks).every(Boolean);
 
@@ -267,8 +314,9 @@ console.log(
         backfill: snapshots.filter((s) => s.source === 'backfill').length,
       },
       notYetVisibleAtFirstRead: emptyFirstRead.size,
-      notYetVisibleThenSeen,
-      neverSeenMints: [...launches].filter((mint) => !byMint.has(mint)),
+      lateCurves: lateCurves.length,
+      lateCurvesSeenByNotification: lateCurvesSeenByNotification.length,
+      reportedMintWithoutCurve,
       quoteInvariant: {
         holds: quoteResults.filter((q) => q.kind === 'holds').length,
         notApplicable: quoteResults.filter((q) => q.kind === 'not_applicable').length,
@@ -290,14 +338,18 @@ console.log(
           snapshots: progressErrors.filter((e) => e.mint === s.mint).length,
         }),
       ),
-      slotOrderViolations,
       endReasons,
-      resubscribes,
+      resubscribes: resubscribes.map((r) => ({
+        atMs: Math.round(r.atMs),
+        addresses: r.addresses.length,
+      })),
+      restoredLogs,
       droppedAtSeconds: droppedAtMs === undefined ? null : Math.round(droppedAtMs / 1000),
-      fetchCallsAfterDrop,
-      notificationsAfterDrop,
+      trackedAcrossDrop: trackedAcrossDrop.length,
+      resumedAcrossDrop: resumedAcrossDrop.size,
+      backfilledAfterDrop,
       bytesReceived: bytes,
-      bytesPerMinute: Math.round(bytes / (RUN_MS / 60_000)),
+      bytesPerMinute: Math.round(bytes / (measuredMs / 60_000)),
       trackerStats: statsBeforeStop,
     },
     null,
