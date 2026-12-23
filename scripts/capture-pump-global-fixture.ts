@@ -17,7 +17,7 @@ function fail(reason: string): never {
 }
 
 const config = loadConfig();
-if (config.kind === 'err') fail('config did not load');
+if (config.kind === 'err') fail(`config did not load: ${config.error.issues.join('; ')}`);
 const rpc = createSolanaRpc(
   `https://mainnet.helius-rpc.com/?api-key=${config.value.HELIUS_API_KEY}`,
 );
@@ -52,7 +52,7 @@ const fixture = {
   layoutSource: IDL_SOURCE,
   dataBase64,
 };
-const temp = `${OUTPUT}.tmp`;
+const temp = `${OUTPUT}.${process.pid}.tmp`;
 writeFileSync(temp, `${JSON.stringify(fixture, null, 2)}\n`);
 renameSync(temp, OUTPUT);
 console.log(`wrote ${OUTPUT} at slot ${fixture.slot}`);
