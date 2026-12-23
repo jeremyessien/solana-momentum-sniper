@@ -78,6 +78,38 @@ describe('loadConfig', () => {
     expect(result.kind).toBe('err');
   });
 
+  test('a bad whitelist entry is reported by position, never echoed', () => {
+    const pasted = '123456:AAH-not-an-id';
+    const result = loadConfig({ ...validEnv, TELEGRAM_USER_ID_WHITELIST: `111, ${pasted}` });
+
+    expect(result).toEqual({
+      kind: 'err',
+      error: {
+        kind: 'invalid',
+        issues: ['TELEGRAM_USER_ID_WHITELIST: entry 2 is not a positive whole number'],
+      },
+    });
+  });
+
+  test.each([
+    ['exponent form', '1e3'],
+    ['hex form', '0x10'],
+    ['a decimal', '12.0'],
+    ['a sign', '+12'],
+    ['zero', '0'],
+    ['a number too large to hold exactly', '12345678901234567890'],
+  ])('whitelist rejects %s instead of turning it into some other user ID', (_, id) => {
+    expect(loadConfig({ ...validEnv, TELEGRAM_USER_ID_WHITELIST: id }).kind).toBe('err');
+  });
+
+  test('whitelist keeps the largest exactly representable ID', () => {
+    const result = loadConfig({ ...validEnv, TELEGRAM_USER_ID_WHITELIST: '9007199254740991' });
+
+    expect(result.kind === 'ok' && result.value.TELEGRAM_USER_ID_WHITELIST).toEqual([
+      9007199254740991,
+    ]);
+  });
+
   test('NODE_ENV defaults to development; accepts production; rejects unknown values', () => {
     const dev = loadConfig(validEnv);
     expect(dev.kind).toBe('ok');

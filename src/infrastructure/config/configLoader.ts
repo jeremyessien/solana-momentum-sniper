@@ -24,12 +24,12 @@ const ConfigSchema = z.object({
         return z.NEVER;
       }
       const parsed: number[] = [];
-      for (const id of ids) {
-        const n = Number(id);
-        if (!Number.isInteger(n) || n <= 0) {
+      for (const [index, id] of ids.entries()) {
+        const n = /^[0-9]+$/.test(id) ? Number(id) : Number.NaN;
+        if (!Number.isSafeInteger(n) || n <= 0) {
           ctx.addIssue({
             code: 'custom',
-            message: `'${id}' is not a positive integer`,
+            message: `entry ${index + 1} is not a positive whole number`,
           });
           return z.NEVER;
         }
