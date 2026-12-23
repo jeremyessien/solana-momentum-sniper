@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
 import type { BondingCurveState } from '../shared/bondingCurveState.js';
 import type { LaunchConstants } from '../shared/launchConstants.js';
-import { checkReserveInvariant, curveProgressBps } from './curveProgress.js';
+import { checkReserveInvariant, curveProgressBps, MAYHEM_VAULT_SUPPLY } from './curveProgress.js';
 import { classifyBondingCurve, decodeBondingCurve } from './decodeBondingCurve.js';
 import { decodePumpGlobal } from './decodePumpGlobal.js';
 
@@ -19,6 +19,7 @@ const curveFixtures = readJson<readonly { name: string; dataBase64: string }[]>(
   'bonding-curve-accounts.json',
 );
 const globalFixture = readJson<{ dataBase64: string }>('pump-global-account.json');
+const aboveLaunchFixture = readJson<{ dataBase64: string }>('mayhem-above-launch-curve.json');
 
 const decodedOrThrow = <T>(result: { kind: 'ok'; value: T } | { kind: 'err'; error: unknown }) => {
   if (result.kind === 'err') throw new Error(`decode failed: ${JSON.stringify(result.error)}`);
@@ -85,7 +86,7 @@ describe('curveProgressBps', () => {
   test('a result too large for a safe number is refused rather than rounded', () => {
     expect(
       curveProgressBps(
-        { realTokenReserves: 2n ** 64n - 1n, isMayhemMode: true },
+        { realTokenReserves: MAYHEM_VAULT_SUPPLY, isMayhemMode: true },
         { initialRealTokenReserves: 1n },
       ),
     ).toMatchObject({ kind: 'err', error: { kind: 'real_reserves_out_of_range' } });
@@ -108,8 +109,29 @@ describe('curveProgressBps', () => {
     if (result.kind === 'err') throw new Error('progress failed');
 
     expect(Number.isInteger(result.value)).toBe(true);
-    expect(result.value).toBeGreaterThanOrEqual(0);
+    expect(result.value).toBeGreaterThanOrEqual(curve(name).isMayhemMode ? -12_609 : 0);
     expect(result.value).toBeLessThan(10000);
+  });
+
+  test('a real Mayhem curve sold into above launch gives its exact negative progress', () => {
+    const state = decodedOrThrow(
+      decodeBondingCurve(new Uint8Array(Buffer.from(aboveLaunchFixture.dataBase64, 'base64'))),
+    );
+
+    expect(state.isMayhemMode).toBe(true);
+    expect(state.realTokenReserves).toBe(1_188_316_926_586_921n);
+    expect(curveProgressBps(state, constants)).toEqual({ kind: 'ok', value: -4984 });
+    expect(checkReserveInvariant(state, constants)).toEqual({ kind: 'holds' });
+  });
+
+  test('a Mayhem curve can hold at most the launch amount plus the whole vault', () => {
+    const ceiling = INITIAL_REAL + MAYHEM_VAULT_SUPPLY;
+
+    expect(progressOf(ceiling, true)).toEqual({ kind: 'ok', value: -12_609 });
+    expect(progressOf(ceiling + 1n, true)).toMatchObject({
+      kind: 'err',
+      error: { kind: 'real_reserves_out_of_range' },
+    });
   });
 
   test.each(MIGRATED)('%s is fully sold', (name) => {

@@ -1,4 +1,4 @@
-import { renameSync, writeFileSync } from 'node:fs';
+import { renameSync, rmSync, writeFileSync } from 'node:fs';
 import { address, createSolanaRpc } from '@solana/kit';
 import {
   checkLaunchConstants,
@@ -53,6 +53,11 @@ const fixture = {
   dataBase64,
 };
 const temp = `${OUTPUT}.${process.pid}.tmp`;
-writeFileSync(temp, `${JSON.stringify(fixture, null, 2)}\n`);
-renameSync(temp, OUTPUT);
+try {
+  writeFileSync(temp, `${JSON.stringify(fixture, null, 2)}\n`);
+  renameSync(temp, OUTPUT);
+} catch (error) {
+  rmSync(temp, { force: true });
+  fail(`write failed: ${error instanceof Error ? error.message : String(error)}`);
+}
 console.log(`wrote ${OUTPUT} at slot ${fixture.slot}`);

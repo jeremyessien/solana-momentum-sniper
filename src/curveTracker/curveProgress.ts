@@ -3,6 +3,7 @@ import type { LaunchConstants } from '../shared/launchConstants.js';
 import { err, ok, type Result } from '../shared/result.js';
 
 const BASIS_POINTS = 10_000n;
+export const MAYHEM_VAULT_SUPPLY = 1_000_000_000_000_000n;
 
 export type CurveProgressError =
   | { readonly kind: 'zero_initial_real_token_reserves' }
@@ -34,7 +35,8 @@ export const curveProgressBps = (
     realTokenReserves: remaining,
     initialRealTokenReserves: initial,
   });
-  if (remaining < 0n || (remaining > initial && !state.isMayhemMode)) return outOfRange;
+  const ceiling = state.isMayhemMode ? initial + MAYHEM_VAULT_SUPPLY : initial;
+  if (remaining < 0n || remaining > ceiling) return outOfRange;
   const bps = floorDiv((initial - remaining) * BASIS_POINTS, initial);
   if (bps < BigInt(Number.MIN_SAFE_INTEGER)) return outOfRange;
   return ok(Number(bps));
