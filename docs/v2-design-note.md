@@ -151,14 +151,15 @@ What each new piece needs, and nothing more:
 | Initial virtual token reserves | 1,073,000,000.000000 tokens |
 | Initial real token reserves | 793,100,000.000000 tokens |
 | Initial virtual SOL reserves | 30 SOL |
+| Token total supply | 1,000,000,000.000000 tokens |
 
-Startup fails loudly if they differ from what the decoder was validated against.
+Startup fails loudly if any of the four differs from what the decoder was validated against (issue #44).
 
-**Formulas** (all in `bigint`, standard coins only):
+**Formulas** (all in `bigint`):
 
-- **Progress** in basis points = `(initialReal − realTokenReserves) × 10000 / initialReal`. It is undefined for Mayhem and non-SOL coins, which are excluded from progress-based analysis.
+- **Progress** in basis points = `(initialReal − realTokenReserves) × 10000 / initialReal`, rounded down. *Amended by #44:* it is exact for **every** class. Create transactions show that standard, Mayhem and non-SOL-quoted coins all launch with 793.1M real tokens; Mayhem's extra 1B supply is minted to the Mayhem vault, not the curve. Analysis still keeps the classes separate. What stays restricted is the SOL side (price, SOL raised): on Mayhem coins, `virtualQuoteReserves − realQuoteReserves` starts at 30 SOL but was observed to drift from it after trading.
 - **Price** is a rational pair `(virtualQuoteReserves, virtualTokenReserves)`. It is never a float in arithmetic; conversion happens only for display.
-- **Per-snapshot data-quality invariant**: `virtualTokenReserves − realTokenReserves == initialVirtual − initialReal` (279.9M). A violation marks the coin `decode_suspect` and raises an alarm.
+- **Per-snapshot data-quality invariant**: `virtualTokenReserves − realTokenReserves == initialVirtual − initialReal` (279.9M). A curve that is complete with all four reserves zero is `migrated`, which is what migration leaves behind. Any other mismatch marks the coin `decode_suspect` and raises an alarm. The invariant cannot see a constants change that keeps the 279.9M gap, nor one to the SOL side alone. The startup check catches such a change only at the next restart. A first-snapshot check in the curve tracker (#45) closes the gap while running.
 
 ## Failure modes
 
