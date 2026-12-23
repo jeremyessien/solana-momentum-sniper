@@ -4,7 +4,12 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
 import type { BondingCurveState } from '../shared/bondingCurveState.js';
 import type { LaunchConstants } from '../shared/launchConstants.js';
-import { checkReserveInvariant, curveProgressBps, MAYHEM_VAULT_SUPPLY } from './curveProgress.js';
+import {
+  checkQuoteInvariant,
+  checkReserveInvariant,
+  curveProgressBps,
+  MAYHEM_VAULT_SUPPLY,
+} from './curveProgress.js';
 import { classifyBondingCurve, decodeBondingCurve } from './decodeBondingCurve.js';
 import { decodePumpGlobal } from './decodePumpGlobal.js';
 
@@ -210,5 +215,36 @@ describe('checkReserveInvariant edge cases', () => {
       expectedGap: 279_900_000_000_000n,
       observedGap: 279_900_000_000_001n,
     });
+  });
+});
+
+describe('checkQuoteInvariant', () => {
+  test.each([
+    'standard_untraded',
+    'standard_traded',
+  ])('%s keeps exactly the launch SOL gap between virtual and real quote', (name) => {
+    expect(checkQuoteInvariant(curve(name), constants)).toEqual({ kind: 'holds' });
+  });
+
+  test.each(['mayhem_live', 'non_sol_quote_live', ...MIGRATED])('%s is not checked', (name) => {
+    expect(checkQuoteInvariant(curve(name), constants)).toEqual({ kind: 'not_applicable' });
+  });
+
+  test('a standard curve one lamport off is a violation and reports what was seen', () => {
+    const state = curve('standard_traded');
+    const off = { ...state, virtualQuoteReserves: state.virtualQuoteReserves + 1n };
+
+    expect(checkQuoteInvariant(off, constants)).toEqual({
+      kind: 'violated',
+      expectedGap: 30_000_000_000n,
+      observedGap: 30_000_000_001n,
+    });
+  });
+
+  test('a standard curve quoted in wrapped SOL is checked like one quoted in native SOL', () => {
+    const state = curve('standard_traded');
+    const wrapped = { ...state, quoteMint: 'So11111111111111111111111111111111111111112' };
+
+    expect(checkQuoteInvariant(wrapped, constants)).toEqual({ kind: 'holds' });
   });
 });

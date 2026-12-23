@@ -70,7 +70,9 @@ export const decodeBondingCurve = (
   });
 };
 
-export const classifyBondingCurve = (state: BondingCurveState): BondingCurveClass => {
+export const classifyBondingCurve = (
+  state: Pick<BondingCurveState, 'isMayhemMode' | 'quoteMint'>,
+): BondingCurveClass => {
   if (state.isMayhemMode) return 'mayhem';
   if (state.quoteMint !== DEFAULT_ADDRESS && state.quoteMint !== WRAPPED_SOL_MINT) {
     return 'non_sol_quote';
