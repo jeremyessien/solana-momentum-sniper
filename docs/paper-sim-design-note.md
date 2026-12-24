@@ -78,7 +78,8 @@ The fee figures were first taken from secondary sources (cryptoslate.com, smithi
    - Progress threshold: buy when progress first crosses X% within T seconds of launch. Sell at progress Y, after H seconds, or on a stop at −Z%.
    - Speed: buy when progress rose by at least D points in the last S seconds. Same exits.
    - Do nothing: the baseline. Buy at the first snapshot, sell after H seconds. This shows what fees and drift do on their own.
-3. **Data before judging: at least 7 days and 2,000 standard coins.** The first 60% is for choosing parameters, the last 40% for judging them.
+3. **Data before judging: at least 3 days, and at least 100 trades per rule in the judging part.** The first 60% of the time is for choosing parameters, the last 40% for judging them. Coin count isn't the limit: the first hour on the Mac saw about 77 standard coins an hour, roughly 1,850 a day. What limits it is how many coins a rule actually trades. 56% of coins reached 30% progress, 17% reached 50% and 8% reached 70%, so a rule that buys late may need more than 3 days to reach 100 trades. A rule short of 100 waits for more data.
+4. **A forward check before any real money.** A rule that looks profitable is run again, unchanged, on the days after the first judgement, which it has never seen. It goes to the capped pilot only if it still clears costs there. These first 3 days fall over Christmas, and memecoin profits come from a few big winners that a short window can miss or catch by luck, so the second check isn't optional.
 
 ## What comes after
 
