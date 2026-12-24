@@ -25,6 +25,7 @@ const healthy = (nowMs: number, overrides: Partial<Observation> = {}): Observati
   heliusCalls: 0,
   dataErrors: 0,
   refusedSubscriptions: 0,
+  unansweredRequestDrops: 0,
   ...overrides,
 });
 
@@ -232,6 +233,26 @@ describe('data errors', () => {
       [],
       ['🚨 4 new decode failures or invariant violations (check the logs)'],
       [],
+    ]);
+  });
+});
+
+describe('reconnects for an unanswered request', () => {
+  test('are reported at most once an hour, with the count since the last report', () => {
+    const messages = run([
+      healthy(MIN, { unansweredRequestDrops: 1 }),
+      healthy(2 * MIN, { unansweredRequestDrops: 2 }),
+      healthy(MIN + DATA_ERROR_REPEAT_MS, { unansweredRequestDrops: 9 }),
+    ]);
+
+    expect(messages).toEqual([
+      [
+        '🚨 Helius left a request unanswered for 60 s; reconnected 1 more times for it (check the logs)',
+      ],
+      [],
+      [
+        '🚨 Helius left a request unanswered for 60 s; reconnected 8 more times for it (check the logs)',
+      ],
     ]);
   });
 });
