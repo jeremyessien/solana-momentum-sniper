@@ -1,6 +1,7 @@
 import type { BondingCurveState } from '../shared/bondingCurveState.js';
 import type { LaunchConstants } from '../shared/launchConstants.js';
 import { err, ok, type Result } from '../shared/result.js';
+import { classifyBondingCurve } from './decodeBondingCurve.js';
 
 const BASIS_POINTS = 10_000n;
 export const MAYHEM_VAULT_SUPPLY = 1_000_000_000_000_000n;
@@ -42,26 +43,49 @@ export const curveProgressBps = (
   return ok(Number(bps));
 };
 
+type ReserveFields = Pick<
+  BondingCurveState,
+  | 'virtualTokenReserves'
+  | 'virtualQuoteReserves'
+  | 'realTokenReserves'
+  | 'realQuoteReserves'
+  | 'complete'
+>;
+
+export const isMigrated = (state: ReserveFields): boolean =>
+  state.complete &&
+  state.virtualTokenReserves === 0n &&
+  state.virtualQuoteReserves === 0n &&
+  state.realTokenReserves === 0n &&
+  state.realQuoteReserves === 0n;
+
 export const checkReserveInvariant = (
-  state: Pick<
-    BondingCurveState,
-    | 'virtualTokenReserves'
-    | 'virtualQuoteReserves'
-    | 'realTokenReserves'
-    | 'realQuoteReserves'
-    | 'complete'
-  >,
+  state: ReserveFields,
   constants: Pick<LaunchConstants, 'initialVirtualTokenReserves' | 'initialRealTokenReserves'>,
 ): ReserveInvariant => {
-  const zeroed =
-    state.virtualTokenReserves === 0n &&
-    state.virtualQuoteReserves === 0n &&
-    state.realTokenReserves === 0n &&
-    state.realQuoteReserves === 0n;
-  if (state.complete && zeroed) return { kind: 'migrated' };
+  if (isMigrated(state)) return { kind: 'migrated' };
 
   const expectedGap = constants.initialVirtualTokenReserves - constants.initialRealTokenReserves;
   const observedGap = state.virtualTokenReserves - state.realTokenReserves;
+  return observedGap === expectedGap
+    ? { kind: 'holds' }
+    : { kind: 'violated', expectedGap, observedGap };
+};
+
+export type QuoteInvariant =
+  | { readonly kind: 'holds' }
+  | { readonly kind: 'not_applicable' }
+  | { readonly kind: 'violated'; readonly expectedGap: bigint; readonly observedGap: bigint };
+
+export const checkQuoteInvariant = (
+  state: ReserveFields & Pick<BondingCurveState, 'isMayhemMode' | 'quoteMint'>,
+  constants: Pick<LaunchConstants, 'initialVirtualSolReserves'>,
+): QuoteInvariant => {
+  if (classifyBondingCurve(state) !== 'standard' || isMigrated(state)) {
+    return { kind: 'not_applicable' };
+  }
+  const expectedGap = constants.initialVirtualSolReserves;
+  const observedGap = state.virtualQuoteReserves - state.realQuoteReserves;
   return observedGap === expectedGap
     ? { kind: 'holds' }
     : { kind: 'violated', expectedGap, observedGap };

@@ -31,7 +31,8 @@
     "capture:curve-fixtures": "tsx --env-file=.env scripts/capture-curve-fixtures.ts",
     "verify:curve-decoder-live": "tsx --env-file=.env scripts/verify-curve-decoder-live.ts",
     "capture:pumpportal-feed-fixtures": "tsx --env-file=.env scripts/capture-pumpportal-feed-fixtures.ts",
-    "capture:pump-global-fixture": "tsx --env-file=.env scripts/capture-pump-global-fixture.ts"
+    "capture:pump-global-fixture": "tsx --env-file=.env scripts/capture-pump-global-fixture.ts",
+    "verify:curve-tracker-live": "tsx --env-file=.env scripts/verify-curve-tracker-live.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.14",
