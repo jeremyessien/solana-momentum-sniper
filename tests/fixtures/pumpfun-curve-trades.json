@@ -1,0 +1,765 @@
+{
+  "capturedAt": "2026-12-24T10:45:05.205Z",
+  "trades": [
+    {
+      "signature": "5nBbWSnNbXL2TgqgbZztJzgYreCLEcaiczxHJpEVbQFamUZFDqiB7df6pVqEyatURBWLS8LUqKgWmuVp6EnmT5Hh",
+      "slot": 485366884,
+      "curve": "Ao9azoryzbrgcrVciihoDqmG44TE5KmRLe8FDq9Sg1hL",
+      "instruction": "SellV3",
+      "isBuy": false,
+      "solAmount": "116203702",
+      "tokenAmount": "542270705662",
+      "after": {
+        "virtualTokenReserves": "387848749611010",
+        "virtualQuoteReserves": "82996271409",
+        "realTokenReserves": "107948749611010",
+        "realQuoteReserves": "52996271409"
+      },
+      "feeBasisPoints": "95",
+      "fee": "1103936",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "348612",
+      "buyerPaid": null
+    },
+    {
+      "signature": "2Y4mqT52MKDe5p9mQetFASpDZ9VL6kLYZReiXNP4RUaDe2PQL8qS648k6FcW5SHAZULLJPFuh6JbxwELPsN8X1hr",
+      "slot": 485366884,
+      "curve": "Ao9azoryzbrgcrVciihoDqmG44TE5KmRLe8FDq9Sg1hL",
+      "instruction": "BuyExactQuoteInV3",
+      "isBuy": true,
+      "solAmount": "10437518",
+      "tokenAmount": "48645232714",
+      "after": {
+        "virtualTokenReserves": "387306478905348",
+        "virtualQuoteReserves": "83112475111",
+        "realTokenReserves": "107406478905348",
+        "realQuoteReserves": "53112475111"
+      },
+      "feeBasisPoints": "95",
+      "fee": "99157",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "31313",
+      "buyerPaid": "10567988"
+    },
+    {
+      "signature": "5jBjfT6wsVN951648FoLTyzDpEmx2N6iZ1FwHpnEDa3cWZZo5PqoxoHCtVg7wX7rQsxRGhcmqx1RaEh2is5zgKs9",
+      "slot": 485366884,
+      "curve": "Ao9azoryzbrgcrVciihoDqmG44TE5KmRLe8FDq9Sg1hL",
+      "instruction": "SellV3",
+      "isBuy": false,
+      "solAmount": "9082103",
+      "tokenAmount": "42328863847",
+      "after": {
+        "virtualTokenReserves": "387355124138062",
+        "virtualQuoteReserves": "83102037593",
+        "realTokenReserves": "107455124138062",
+        "realQuoteReserves": "53102037593"
+      },
+      "feeBasisPoints": "95",
+      "fee": "86280",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "27247",
+      "buyerPaid": null
+    },
+    {
+      "signature": "3Ea4s6qVP9xgNRjvCgPVnJqqr1BohFv4eXyT9qxrMergWhEAGrUWh3i5wRdnrbx4do3eK5yec4dWj2i4LnBYTZVr",
+      "slot": 485366882,
+      "curve": "Ao9azoryzbrgcrVciihoDqmG44TE5KmRLe8FDq9Sg1hL",
+      "instruction": "BuyExactSolIn",
+      "isBuy": true,
+      "solAmount": "19753085",
+      "tokenAmount": "92074814645",
+      "after": {
+        "virtualTokenReserves": "387312795274215",
+        "virtualQuoteReserves": "83111119696",
+        "realTokenReserves": "107412795274215",
+        "realQuoteReserves": "53111119696"
+      },
+      "feeBasisPoints": "95",
+      "fee": "187655",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "59260",
+      "buyerPaid": null
+    },
+    {
+      "signature": "3pLiLX4oiBBKcafpsBTZ7Pvd3h9idLytNs7BXHmhrWwQGVimzUVk4fj6ftkEgQ43wp4kpeV7f5HX71Kf61YmyEkH",
+      "slot": 485366882,
+      "curve": "Ao9azoryzbrgcrVciihoDqmG44TE5KmRLe8FDq9Sg1hL",
+      "instruction": "Sell",
+      "isBuy": false,
+      "solAmount": "30690837",
+      "tokenAmount": "143040007794",
+      "after": {
+        "virtualTokenReserves": "387404870088860",
+        "virtualQuoteReserves": "83091366611",
+        "realTokenReserves": "107504870088860",
+        "realQuoteReserves": "53091366611"
+      },
+      "feeBasisPoints": "95",
+      "fee": "291563",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "92073",
+      "buyerPaid": null
+    },
+    {
+      "signature": "2BgbktLBhcvsHtuD5mLUNYCmqWTEWk7LSfGnb4ZBxuaF8oSf1kMKqMojj4BgtBG7gKnLwg3V2pvzAhRMqvDXfzGC",
+      "slot": 485366882,
+      "curve": "Ao9azoryzbrgcrVciihoDqmG44TE5KmRLe8FDq9Sg1hL",
+      "instruction": "BuyExactSolIn",
+      "isBuy": true,
+      "solAmount": "29629629",
+      "tokenAmount": "138092293907",
+      "after": {
+        "virtualTokenReserves": "387261830081066",
+        "virtualQuoteReserves": "83122057448",
+        "realTokenReserves": "107361830081066",
+        "realQuoteReserves": "53122057448"
+      },
+      "feeBasisPoints": "95",
+      "fee": "281482",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "88889",
+      "buyerPaid": null
+    },
+    {
+      "signature": "5Yoo9k3tXNMLK5tFinF16o6X3pSNQ5z3LpNaLG7FB1fs2CEVVdevXXVK2RmY6o5aq1TLRK4fVmz1dDopisgFLgwH",
+      "slot": 485366881,
+      "curve": "Ao9azoryzbrgcrVciihoDqmG44TE5KmRLe8FDq9Sg1hL",
+      "instruction": "SellV3",
+      "isBuy": false,
+      "solAmount": "61336494",
+      "tokenAmount": "285756795823",
+      "after": {
+        "virtualTokenReserves": "387399922374973",
+        "virtualQuoteReserves": "83092427819",
+        "realTokenReserves": "107499922374973",
+        "realQuoteReserves": "53092427819"
+      },
+      "feeBasisPoints": "95",
+      "fee": "582697",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "184010",
+      "buyerPaid": null
+    },
+    {
+      "signature": "65jRpRuTYqusqxxFY3pgY4od2R8TdyUBe61u4ktX7nbCnLLy4EF49spvUxm3DEMtGxLMt173uAvfXrSA4xviWKmL",
+      "slot": 485366880,
+      "curve": "Ao9azoryzbrgcrVciihoDqmG44TE5KmRLe8FDq9Sg1hL",
+      "instruction": "SellV2",
+      "isBuy": false,
+      "solAmount": "10860759495",
+      "tokenAmount": "44720258951012",
+      "after": {
+        "virtualTokenReserves": "387114165579150",
+        "virtualQuoteReserves": "83153764313",
+        "realTokenReserves": "107214165579150",
+        "realQuoteReserves": "53153764313"
+      },
+      "feeBasisPoints": "95",
+      "fee": "103177216",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "32582279",
+      "buyerPaid": null
+    },
+    {
+      "signature": "5xYmSM2Td9HEMQ8YULND7yWa8H5A2gNxaXeEjToKDd4QzdrSVGdxo76Z6XiVLLREPtY36bNErpq9cwfySm34u3Mm",
+      "slot": 485357788,
+      "curve": "8UJTQL8qGiVMd6HfST6zRHDsKL9U7E8zHKufaXMVvJES",
+      "instruction": "Buy",
+      "isBuy": true,
+      "solAmount": "85005359057",
+      "tokenAmount": "793100000000000",
+      "after": {
+        "virtualTokenReserves": "279900000000000",
+        "virtualQuoteReserves": "115005359057",
+        "realTokenReserves": "0",
+        "realQuoteReserves": "85005359057"
+      },
+      "feeBasisPoints": "95",
+      "fee": "807550912",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "255016078",
+      "buyerPaid": null
+    },
+    {
+      "signature": "5Edu1UfUfa4wcqNCsEmTTuHhEagnuR86embyFWDB4cP3YZww3zfyAt4dXfucyCZyj8k6ziMaNRUq5isL6SrxytUr",
+      "slot": 485368555,
+      "curve": "FEXvbHA4vXbhSNSy1CTePGhnXJ5dpAScqxQap2LoGYeM",
+      "instruction": "BuyExactQuoteInV3",
+      "isBuy": true,
+      "solAmount": "16277896",
+      "tokenAmount": "349752671110",
+      "after": {
+        "virtualTokenReserves": "831477629612092",
+        "virtualQuoteReserves": "38714211229",
+        "realTokenReserves": "551577629612092",
+        "realQuoteReserves": "8714211229"
+      },
+      "feeBasisPoints": "95",
+      "fee": "154641",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "48834",
+      "buyerPaid": null
+    },
+    {
+      "signature": "NmQ61PjtppFQywXvkH1WSzynhgq5HryZc1rc1Y4r556sWV9BZvgLTQ6JaJYwwh3g3rAvzp9EGNYdVqVhGUMa6ry",
+      "slot": 485368534,
+      "curve": "FEXvbHA4vXbhSNSy1CTePGhnXJ5dpAScqxQap2LoGYeM",
+      "instruction": "BuyExactQuoteInV2",
+      "isBuy": true,
+      "solAmount": "140008552",
+      "tokenAmount": "3020467183778",
+      "after": {
+        "virtualTokenReserves": "831827382283202",
+        "virtualQuoteReserves": "38697933333",
+        "realTokenReserves": "551927382283202",
+        "realQuoteReserves": "8697933333"
+      },
+      "feeBasisPoints": "95",
+      "fee": "1330082",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "420026",
+      "buyerPaid": null
+    },
+    {
+      "signature": "oci3cnKhfuhtjEr8xD2iBXCcfpcwdN3fPatwLyu2X7s2R3YevrHA1oYQqyTnWCNoDV7UzCYQ4ckASLZb3FdWHk3",
+      "slot": 485368527,
+      "curve": "FEXvbHA4vXbhSNSy1CTePGhnXJ5dpAScqxQap2LoGYeM",
+      "instruction": "BuyExactQuoteInV3",
+      "isBuy": true,
+      "solAmount": "488323736",
+      "tokenAmount": "10708702188040",
+      "after": {
+        "virtualTokenReserves": "834847849466980",
+        "virtualQuoteReserves": "38557924781",
+        "realTokenReserves": "554947849466980",
+        "realQuoteReserves": "8557924781"
+      },
+      "feeBasisPoints": "95",
+      "fee": "4639076",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "1464972",
+      "buyerPaid": null
+    },
+    {
+      "signature": "2QMn14AEeWWeoUCWffj5kjDKYdWjFhgtzUeh9TLK2Zggueu4gg3oYnZ2YNQhSeZg1Mk2EMaSZhyayPASqVLH6Hve",
+      "slot": 485368524,
+      "curve": "FEXvbHA4vXbhSNSy1CTePGhnXJ5dpAScqxQap2LoGYeM",
+      "instruction": "BuyExactQuoteInV3",
+      "isBuy": true,
+      "solAmount": "651280784",
+      "tokenAmount": "14717248908862",
+      "after": {
+        "virtualTokenReserves": "845556551655020",
+        "virtualQuoteReserves": "38069601045",
+        "realTokenReserves": "565656551655020",
+        "realQuoteReserves": "8069601045"
+      },
+      "feeBasisPoints": "95",
+      "fee": "6187168",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "1953843",
+      "buyerPaid": null
+    },
+    {
+      "signature": "4Eeqt7mju9rdRQi3Mi3qTAVDZZSM5jtX4b3s9pmE8UvU1xvuH5EMX8ZbimLfbARKE6b8a4UcpmxNyWDFcfTt1JrK",
+      "slot": 485368519,
+      "curve": "FEXvbHA4vXbhSNSy1CTePGhnXJ5dpAScqxQap2LoGYeM",
+      "instruction": "BuyExactQuoteInV2",
+      "isBuy": true,
+      "solAmount": "32589157",
+      "tokenAmount": "749900998626",
+      "after": {
+        "virtualTokenReserves": "860273800563882",
+        "virtualQuoteReserves": "37418320261",
+        "realTokenReserves": "580373800563882",
+        "realQuoteReserves": "7418320261"
+      },
+      "feeBasisPoints": "95",
+      "fee": "309597",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "97768",
+      "buyerPaid": null
+    },
+    {
+      "signature": "56pD7NZDfKr4Quyj4sCwHtYhyH1dwLoh17TKCPN9YE3aBkLdTmK4pFgVhyJVLzSbLosFMD1rhVRav8UXcYr3cvYV",
+      "slot": 485368510,
+      "curve": "FEXvbHA4vXbhSNSy1CTePGhnXJ5dpAScqxQap2LoGYeM",
+      "instruction": "BuyExactQuoteInV2",
+      "isBuy": true,
+      "solAmount": "32589157",
+      "tokenAmount": "751209517253",
+      "after": {
+        "virtualTokenReserves": "861023701562508",
+        "virtualQuoteReserves": "37385731104",
+        "realTokenReserves": "581123701562508",
+        "realQuoteReserves": "7385731104"
+      },
+      "feeBasisPoints": "95",
+      "fee": "309597",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "97768",
+      "buyerPaid": null
+    },
+    {
+      "signature": "5ayxfrS6DwENh2GX1RGJPxhgcmEKLVFYVxMa9JeC3fzpHp9RvCxV13ux5tiNnAFPeN6imn6SvFxEaiccJqT6dZbk",
+      "slot": 485368496,
+      "curve": "FEXvbHA4vXbhSNSy1CTePGhnXJ5dpAScqxQap2LoGYeM",
+      "instruction": "BuyExactQuoteInV2",
+      "isBuy": true,
+      "solAmount": "81385264",
+      "tokenAmount": "1881740600035",
+      "after": {
+        "virtualTokenReserves": "861774911079761",
+        "virtualQuoteReserves": "37353141947",
+        "realTokenReserves": "581874911079761",
+        "realQuoteReserves": "7353141947"
+      },
+      "feeBasisPoints": "95",
+      "fee": "773161",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "244156",
+      "buyerPaid": null
+    },
+    {
+      "signature": "5d4vPReWc8JsG2zSJ9xh787mCWeDznqw1hMvw9qWGhRctRdCLJeMHEgSYcA78SKJjzxLDEZv8gkmW8CU5zxfNj4h",
+      "slot": 485368486,
+      "curve": "FEXvbHA4vXbhSNSy1CTePGhnXJ5dpAScqxQap2LoGYeM",
+      "instruction": "SellV2",
+      "isBuy": false,
+      "solAmount": "5135142",
+      "tokenAmount": "118974521238",
+      "after": {
+        "virtualTokenReserves": "863656651679796",
+        "virtualQuoteReserves": "37271756683",
+        "realTokenReserves": "583756651679796",
+        "realQuoteReserves": "7271756683"
+      },
+      "feeBasisPoints": "95",
+      "fee": "48784",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "15406",
+      "buyerPaid": null
+    },
+    {
+      "signature": "4r7x8ZSKRS5Lyd7e4iV66bx5P4LwJBwx7FjVCQ61SCLt9ocQWemLM75iMKMmshhHSW3DsTUvSE9CFXjxzYnznMFF",
+      "slot": 485367747,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV2",
+      "isBuy": false,
+      "solAmount": "29518336",
+      "tokenAmount": "902747223162",
+      "after": {
+        "virtualTokenReserves": "992647840773077",
+        "virtualQuoteReserves": "32428419492",
+        "realTokenReserves": "712747840773077",
+        "realQuoteReserves": "2428419492"
+      },
+      "feeBasisPoints": "95",
+      "fee": "280425",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "88556",
+      "buyerPaid": null
+    },
+    {
+      "signature": "NBhCvabJc3U3QJ6G4huxMjcvpBR28GWtMT7RoebwcpMZ76bZi9yBfB3B9EUSPmiHDTeQuiCnd4wEt2cCUMrr1aW",
+      "slot": 485366116,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV2",
+      "isBuy": false,
+      "solAmount": "13671767",
+      "tokenAmount": "417561941026",
+      "after": {
+        "virtualTokenReserves": "991745093549915",
+        "virtualQuoteReserves": "32457937828",
+        "realTokenReserves": "711845093549915",
+        "realQuoteReserves": "2457937828"
+      },
+      "feeBasisPoints": "95",
+      "fee": "129882",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "41016",
+      "buyerPaid": null
+    },
+    {
+      "signature": "5tCzYMQ6GwU9mjk3zobTdNn86zS361bhWnCHTQuZSjU4zx2BgnSt9GZYEduwmnoszyXaeXex2Ce85XYSZSBVxrBE",
+      "slot": 485365994,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV2",
+      "isBuy": false,
+      "solAmount": "7842160",
+      "tokenAmount": "239355932686",
+      "after": {
+        "virtualTokenReserves": "991327531608889",
+        "virtualQuoteReserves": "32471609595",
+        "realTokenReserves": "711427531608889",
+        "realQuoteReserves": "2471609595"
+      },
+      "feeBasisPoints": "95",
+      "fee": "74501",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "23527",
+      "buyerPaid": null
+    },
+    {
+      "signature": "2hBEGRDej98mS7Ki5ihQ1S5yVPxEmVFdn3u9777epLdkUr1YkVFrDEJq8aEe1ZWZANBqKLVqvozVUQtPRypqbF6z",
+      "slot": 485365153,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV3",
+      "isBuy": false,
+      "solAmount": "45108885",
+      "tokenAmount": "1374557626071",
+      "after": {
+        "virtualTokenReserves": "991088175676203",
+        "virtualQuoteReserves": "32479451755",
+        "realTokenReserves": "711188175676203",
+        "realQuoteReserves": "2479451755"
+      },
+      "feeBasisPoints": "95",
+      "fee": "428535",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "135327",
+      "buyerPaid": null
+    },
+    {
+      "signature": "FvvdXL6om2n9aqrF4iVXLoMeCbp58QEYQsnvRQGm44BzuPNEy2unENTxunaQnTYBfVJDoWTuPu3GUySh4HH3Lhz",
+      "slot": 485364208,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV3",
+      "isBuy": false,
+      "solAmount": "122236588",
+      "tokenAmount": "3705699366267",
+      "after": {
+        "virtualTokenReserves": "989713618050132",
+        "virtualQuoteReserves": "32524560640",
+        "realTokenReserves": "709813618050132",
+        "realQuoteReserves": "2524560640"
+      },
+      "feeBasisPoints": "95",
+      "fee": "1161248",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "366710",
+      "buyerPaid": null
+    },
+    {
+      "signature": "2bzq6cVorKPgvVyQBR6kgXpwarpn2UPM83457NMBpzmnixJ5MHLzRindREnWDznmWCpUNhvhfXHVLW7W6izVYTe3",
+      "slot": 485363601,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV3",
+      "isBuy": false,
+      "solAmount": "29917420",
+      "tokenAmount": "902747223161",
+      "after": {
+        "virtualTokenReserves": "986007918683865",
+        "virtualQuoteReserves": "32646797228",
+        "realTokenReserves": "706107918683865",
+        "realQuoteReserves": "2646797228"
+      },
+      "feeBasisPoints": "95",
+      "fee": "284216",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "89753",
+      "buyerPaid": null
+    },
+    {
+      "signature": "5K9XJmzcfvSegWoVnMHz3t8Cq4N86AmNx7urVausynJcwcRxVBe9R8so8ekBU9u9N4yF624avHYHWU9gDo1nXGkh",
+      "slot": 485362707,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV3",
+      "isBuy": false,
+      "solAmount": "5034982",
+      "tokenAmount": "151766275765",
+      "after": {
+        "virtualTokenReserves": "985105171460704",
+        "virtualQuoteReserves": "32676714648",
+        "realTokenReserves": "705205171460704",
+        "realQuoteReserves": "2676714648"
+      },
+      "feeBasisPoints": "95",
+      "fee": "47833",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "15105",
+      "buyerPaid": null
+    },
+    {
+      "signature": "2ZqbDxFyv6DCrYHnLKPBob3JLNbjtN8rmJdESsskt1ahWPjobFxKQP3MKQazvmuAXgbMoW3MiDbaRjz3QcKeTwCK",
+      "slot": 485362511,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV3",
+      "isBuy": false,
+      "solAmount": "66880351",
+      "tokenAmount": "2011504895013",
+      "after": {
+        "virtualTokenReserves": "984953405184939",
+        "virtualQuoteReserves": "32681749630",
+        "realTokenReserves": "705053405184939",
+        "realQuoteReserves": "2681749630"
+      },
+      "feeBasisPoints": "95",
+      "fee": "635364",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "200642",
+      "buyerPaid": null
+    },
+    {
+      "signature": "By2YCjJTXEEFtw5FB4E6oj92MsyuHTszFKKPuZ9QJDZXV1CNDGWceRdAnJkM1wNCiyAdGXRF4s7MC89119b7T2G",
+      "slot": 485362483,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV2",
+      "isBuy": false,
+      "solAmount": "32529295",
+      "tokenAmount": "975389775974",
+      "after": {
+        "virtualTokenReserves": "982941900289926",
+        "virtualQuoteReserves": "32748629981",
+        "realTokenReserves": "703041900289926",
+        "realQuoteReserves": "2748629981"
+      },
+      "feeBasisPoints": "95",
+      "fee": "309029",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "97588",
+      "buyerPaid": null
+    },
+    {
+      "signature": "4Zk7jXJEvyJUyknQcYsErAHmLG7jqZDuMfceAem5a5YsU2xPKU994kVh74v6s9hYpNsM9td2eY4yyMYHHigz52Ed",
+      "slot": 485362411,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV2",
+      "isBuy": false,
+      "solAmount": "283118766",
+      "tokenAmount": "8385777792659",
+      "after": {
+        "virtualTokenReserves": "980647009340503",
+        "virtualQuoteReserves": "32825267683",
+        "realTokenReserves": "700747009340503",
+        "realQuoteReserves": "2825267683"
+      },
+      "feeBasisPoints": "95",
+      "fee": "2689629",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "849357",
+      "buyerPaid": null
+    },
+    {
+      "signature": "3go8LnGvLaRPkXFNjjE6BTMeDTqBpxdhD1J7kzBAy6rhdErA2RKq4L3jsAq1suWQf7GWxjZsCQCVKXqS1rYEuWe4",
+      "slot": 485362364,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV2",
+      "isBuy": false,
+      "solAmount": "14951961",
+      "tokenAmount": "438881268801",
+      "after": {
+        "virtualTokenReserves": "972261231547844",
+        "virtualQuoteReserves": "33108386449",
+        "realTokenReserves": "692361231547844",
+        "realQuoteReserves": "3108386449"
+      },
+      "feeBasisPoints": "95",
+      "fee": "142044",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "44856",
+      "buyerPaid": null
+    },
+    {
+      "signature": "2CEr2mVupyXNtZwp7AffdqzNYtC3FFi6VSxwNfpnWELiuoYeKPYLCbs8NSibZ2QFJRMSwJTc5pFLgvLDjhbpEtf9",
+      "slot": 485362279,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV3",
+      "isBuy": false,
+      "solAmount": "76508638",
+      "tokenAmount": "2239552641443",
+      "after": {
+        "virtualTokenReserves": "971822350279043",
+        "virtualQuoteReserves": "33123338410",
+        "realTokenReserves": "691922350279043",
+        "realQuoteReserves": "3123338410"
+      },
+      "feeBasisPoints": "95",
+      "fee": "726833",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "229526",
+      "buyerPaid": null
+    },
+    {
+      "signature": "5T1d28VM6QAE7PqhYwKWzsaypsuXk3wXwhaYV547AMntU46KQP8V46oEUDa1qJvsRimTNHRFh2FG2TFtYHmsw5yw",
+      "slot": 485361849,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV2",
+      "isBuy": false,
+      "solAmount": "5985121",
+      "tokenAmount": "174760599576",
+      "after": {
+        "virtualTokenReserves": "969582797637600",
+        "virtualQuoteReserves": "33199847048",
+        "realTokenReserves": "689682797637600",
+        "realQuoteReserves": "3199847048"
+      },
+      "feeBasisPoints": "95",
+      "fee": "56859",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "17956",
+      "buyerPaid": null
+    },
+    {
+      "signature": "5YXy2bcVZkkpEzPUkEuxF33Wn4y6fKniCpmNNRqkwAWnjLDN6538iGcRRhqcBaVuJo3DBxgewAkgxPqhBdMUBoDN",
+      "slot": 485361811,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV3",
+      "isBuy": false,
+      "solAmount": "42907985",
+      "tokenAmount": "1251035248447",
+      "after": {
+        "virtualTokenReserves": "969408037038024",
+        "virtualQuoteReserves": "33205832169",
+        "realTokenReserves": "689508037038024",
+        "realQuoteReserves": "3205832169"
+      },
+      "feeBasisPoints": "95",
+      "fee": "407626",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "128724",
+      "buyerPaid": null
+    },
+    {
+      "signature": "5ogtRxp9EZAL5D5wwpNU2D2Fky4Q6q5iwb6XbZ9oh7tRSWi73DVXw9nJ9c198twWsZRbSRE1bmHMuW7j75SV2Uxw",
+      "slot": 485361624,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV3",
+      "isBuy": false,
+      "solAmount": "11478857",
+      "tokenAmount": "334132975656",
+      "after": {
+        "virtualTokenReserves": "968157001789577",
+        "virtualQuoteReserves": "33248740154",
+        "realTokenReserves": "688257001789577",
+        "realQuoteReserves": "3248740154"
+      },
+      "feeBasisPoints": "95",
+      "fee": "109050",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "34437",
+      "buyerPaid": null
+    },
+    {
+      "signature": "2GecnNFuuZDRgkgmK4WEb2n8RBpojtVApgKHKrTxkZ3RsUWLsytMY5Q9vZ9jhdhr3j9fjfHgnRV4UvBFyre48MjG",
+      "slot": 485361621,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV3",
+      "isBuy": false,
+      "solAmount": "9074024",
+      "tokenAmount": "263968598092",
+      "after": {
+        "virtualTokenReserves": "967822868813921",
+        "virtualQuoteReserves": "33260219011",
+        "realTokenReserves": "687922868813921",
+        "realQuoteReserves": "3260219011"
+      },
+      "feeBasisPoints": "95",
+      "fee": "86204",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "27223",
+      "buyerPaid": null
+    },
+    {
+      "signature": "58HSQX7zdnwq32UszsZ5BQLCKePqCfBnuGrhk2vaNH1bQYgaiLn69caWMoWpwzfs2FRehXruJuJHJUXqb3sMG425",
+      "slot": 485361621,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV3",
+      "isBuy": false,
+      "solAmount": "1800897",
+      "tokenAmount": "52372021793",
+      "after": {
+        "virtualTokenReserves": "967558900215829",
+        "virtualQuoteReserves": "33269293035",
+        "realTokenReserves": "687658900215829",
+        "realQuoteReserves": "3269293035"
+      },
+      "feeBasisPoints": "95",
+      "fee": "17109",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "5403",
+      "buyerPaid": null
+    },
+    {
+      "signature": "48ACXpc9jzFgwR3bNXyhUAC52BVoewttpYm7NR9aHX8tcg5LtvfktuXbwWFtdHcc2qJHaDqUPpTSiNa3HHMo5CeZ",
+      "slot": 485361411,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV3",
+      "isBuy": false,
+      "solAmount": "47677840",
+      "tokenAmount": "1384463455381",
+      "after": {
+        "virtualTokenReserves": "967506528194036",
+        "virtualQuoteReserves": "33271093932",
+        "realTokenReserves": "687606528194036",
+        "realQuoteReserves": "3271093932"
+      },
+      "feeBasisPoints": "95",
+      "fee": "452940",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "143034",
+      "buyerPaid": null
+    },
+    {
+      "signature": "5G93rVXYV47EEjbAoEsLJ3ZqCq4e7QsGo3MrfyQ2akjRU2v3GYAZKpr5Wt3KyDdnrywm1FCCPEWV5tm7UssFztJ1",
+      "slot": 485361176,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV3",
+      "isBuy": false,
+      "solAmount": "196347615",
+      "tokenAmount": "5660005603398",
+      "after": {
+        "virtualTokenReserves": "966122064738655",
+        "virtualQuoteReserves": "33318771772",
+        "realTokenReserves": "686222064738655",
+        "realQuoteReserves": "3318771772"
+      },
+      "feeBasisPoints": "95",
+      "fee": "1865303",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "589043",
+      "buyerPaid": null
+    },
+    {
+      "signature": "5eMn5LQcV9ea7L81QSUk5mZkZ9WMQjQUhQEGS4PDrvtL1eVU9CWQShg3YXANo7VUpob6aDAssioT8jxBRd8wNb1u",
+      "slot": 485361111,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV3",
+      "isBuy": false,
+      "solAmount": "34073896",
+      "tokenAmount": "975483518521",
+      "after": {
+        "virtualTokenReserves": "960462059135257",
+        "virtualQuoteReserves": "33515119387",
+        "realTokenReserves": "680562059135257",
+        "realQuoteReserves": "3515119387"
+      },
+      "feeBasisPoints": "95",
+      "fee": "323703",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "102222",
+      "buyerPaid": null
+    },
+    {
+      "signature": "3XNWnTfdHM5nP4ZUDVZ5u4Q4DRhSxq1PdjmrJP4HH55oA9T6xve8kYZC9Kkk5HmmEHFH1SDpnohv2jtULA151suz",
+      "slot": 485361105,
+      "curve": "HQisAzdxHKxeo27VYfU6bySae7avyrnazWsvHCWoHq2j",
+      "instruction": "SellV2",
+      "isBuy": false,
+      "solAmount": "66828851",
+      "tokenAmount": "1907464992868",
+      "after": {
+        "virtualTokenReserves": "959486575616736",
+        "virtualQuoteReserves": "33549193283",
+        "realTokenReserves": "679586575616736",
+        "realQuoteReserves": "3549193283"
+      },
+      "feeBasisPoints": "95",
+      "fee": "634875",
+      "creatorFeeBasisPoints": "30",
+      "creatorFee": "200487",
+      "buyerPaid": null
+    }
+  ]
+}
