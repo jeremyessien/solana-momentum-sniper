@@ -1,9 +1,18 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, test } from 'vitest';
 import { acquireProcessLock, type ProcessLock } from './processLock.js';
 
@@ -59,14 +68,20 @@ describe('acquireProcessLock', () => {
     const path = lockPath();
     take(path);
 
-    expect(take(path)).toEqual({ kind: 'err', error: `another process holds ${path}` });
+    expect(take(path)).toEqual({
+      kind: 'err',
+      error: `another process holds ${path} (if none is running, its filesystem may not support file locks)`,
+    });
   });
 
   test('a taker is refused while another process holds the lock', async () => {
     const path = lockPath();
     await holdInAnotherProcess(path);
 
-    expect(take(path)).toEqual({ kind: 'err', error: `another process holds ${path}` });
+    expect(take(path)).toEqual({
+      kind: 'err',
+      error: `another process holds ${path} (if none is running, its filesystem may not support file locks)`,
+    });
   });
 
   test('a holder killed without any chance to clean up leaves nothing to take over', async () => {
@@ -90,7 +105,10 @@ describe('acquireProcessLock', () => {
     const [chunk] = (await once(child.stdout as NodeJS.ReadableStream, 'data')) as [Buffer];
     expect(chunk.toString()).toBe('held');
 
-    expect(take(path)).toEqual({ kind: 'err', error: `another process holds ${path}` });
+    expect(take(path)).toEqual({
+      kind: 'err',
+      error: `another process holds ${path} (if none is running, its filesystem may not support file locks)`,
+    });
   });
 
   test('release lets the next start take the lock', () => {
@@ -99,6 +117,17 @@ describe('acquireProcessLock', () => {
     if (first.kind === 'ok') first.value.release();
 
     expect(take(path).kind).toBe('ok');
+  });
+
+  test('a dot-file lock left by a filesystem without file locks is named in the refusal', () => {
+    const path = lockPath();
+    expect(take(path).kind).toBe('ok');
+    mkdirSync(`${path}.lock`);
+
+    expect(take(path)).toEqual({
+      kind: 'err',
+      error: `another process holds ${path}, or ${path}.lock is left from a filesystem without file locks`,
+    });
   });
 
   test('a file at the path that is not a lock is reported, not thrown or deleted', () => {
@@ -117,4 +146,22 @@ describe('acquireProcessLock', () => {
       error: expect.stringContaining('could not open /nonexistent-dir/x.lock'),
     });
   });
+});
+
+// The lock is a POSIX lock held through SQLite: opening and closing the same file any other way in
+// this process, even to read it, drops it. So only main.ts may name the file.
+test('only main.ts refers to the instance lock file', () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '../../..');
+  const files = (dir: string): string[] =>
+    readdirSync(dir).flatMap((name) => {
+      const path = join(dir, name);
+      return statSync(path).isDirectory() ? files(path) : [path];
+    });
+  const naming = ['src', 'scripts']
+    .flatMap((dir) => files(join(root, dir)))
+    .filter((path) => /\.(ts|mts)$/.test(path) && !path.endsWith('.test.ts'))
+    .filter((path) => readFileSync(path, 'utf8').includes('instance-lock'))
+    .map((path) => relative(root, path));
+
+  expect(naming).toEqual(['src/main.ts']);
 });

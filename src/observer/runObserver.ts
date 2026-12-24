@@ -90,11 +90,12 @@ const refused = (reason: string): Result<never, GlobalReadFailure> =>
 
 const readLaunchConstants = async (
   deps: ObserverDeps,
+  fetchAccounts: ReadAccounts,
 ): Promise<Result<LaunchConstants, GlobalReadFailure>> => {
   let lastError = 'no attempt made';
   for (let attempt = 1; attempt <= GLOBAL_READ_ATTEMPTS; attempt += 1) {
     try {
-      const account = (await deps.fetchAccounts([PUMP_GLOBAL_ADDRESS])).get(PUMP_GLOBAL_ADDRESS);
+      const account = (await fetchAccounts([PUMP_GLOBAL_ADDRESS])).get(PUMP_GLOBAL_ADDRESS);
       if (account === undefined || account.dataBase64 === null) {
         return refused('Pump.fun Global account not found');
       }
@@ -128,7 +129,17 @@ const readLaunchConstants = async (
 export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> => {
   const { clock, logger, db } = deps;
 
-  const constants = await readLaunchConstants(deps);
+  let heliusCalls = 0;
+  const fetchAccounts: ReadAccounts = (addresses) => {
+    heliusCalls += 1;
+    return deps.fetchAccounts(addresses);
+  };
+  const fetchSlot: ReadSlot = () => {
+    heliusCalls += 1;
+    return deps.fetchSlot();
+  };
+
+  const constants = await readLaunchConstants(deps, fetchAccounts);
   if (constants.kind === 'err') {
     return constants.error.kind === 'stopped'
       ? { kind: 'stopped', reason: 'signal' }
@@ -160,15 +171,6 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
   const flaggedCurves = new Set<string>();
   let invariantViolations = 0;
   let refusedSubscriptions = 0;
-  let heliusCalls = 0;
-  const fetchAccounts: ReadAccounts = (addresses) => {
-    heliusCalls += 1;
-    return deps.fetchAccounts(addresses);
-  };
-  const fetchSlot: ReadSlot = () => {
-    heliusCalls += 1;
-    return deps.fetchSlot();
-  };
   const heliusUsage = () => ({
     heliusBytes: subscriptions.bytesReceived(),
     heliusCalls: heliusCalls + subscriptions.socketsOpened(),
@@ -460,7 +462,8 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
   };
 
   const summaryFrom = clock.now();
-  const summaryBaseline = usageNow();
+  // Helius calls count from the process start, so the Global read at start is in the first day.
+  const summaryBaseline = { ...usageNow(), heliusCalls: 0 };
   const stopWatcher = new AbortController();
   const stopTracker = new AbortController();
   const stopSubscriptions = new AbortController();

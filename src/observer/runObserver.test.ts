@@ -864,8 +864,8 @@ describe('feed gaps', () => {
     await h.stop();
 
     expect(h.notified).toHaveLength(2);
-    // The first day has the slot read and the socket opened at start.
-    expect(h.notified[0]).toContain('MB streamed and 2 calls or connections,');
+    // The first day has the Global read, the slot read and the socket opened at start.
+    expect(h.notified[0]).toContain('MB streamed and 3 calls or connections,');
     expect(h.notified[1]).toContain('MB streamed and 0 calls or connections,');
   });
 
@@ -884,7 +884,7 @@ describe('feed gaps', () => {
     expect(h.notified[0]).toContain('📊 Daily summary, 2026-12-24T00:00 to 2026-12-25T00:00 UTC');
     expect(h.notified[0]).toContain('Launches: 2 (created 1, late 1)');
     expect(h.notified[0]).toContain('Snapshots: 2 written, 0 dropped, 0 refused');
-    expect(h.notified[0]).toContain('MB streamed and 2 calls or connections,');
+    expect(h.notified[0]).toContain('MB streamed and 3 calls or connections,');
   });
 
   test('a summary that cannot be counted is reported, and the observer keeps running', async () => {
@@ -912,6 +912,21 @@ describe('feed gaps', () => {
 
     expect(h.logLines.some((l) => l.includes('write after the session ended'))).toBe(false);
     expect(h.rows('SELECT end_reason FROM launches')).toEqual([{ end_reason: 'stopped' }]);
+  });
+
+  test('each attempt at the startup Global read counts as a call', async () => {
+    const h = setup({ failGlobalReads: 2 });
+    await settle();
+    await h.release(GLOBAL_RETRY_DELAY_MS);
+    await settle();
+    await h.release(GLOBAL_RETRY_DELAY_MS);
+    await settle();
+    await h.release(1_000);
+    h.advance(DAY_MS);
+    await h.release(DAY_MS);
+    await h.stop();
+
+    expect(h.notified[0]).toContain('MB streamed and 5 calls or connections,');
   });
 
   test('the next summary covers only the next day', async () => {
