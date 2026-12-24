@@ -6,14 +6,14 @@ import {
   getAddressEncoder,
   getProgramDerivedAddress,
 } from '@solana/kit';
+import { decodeBondingCurve } from '../src/curveTracker/decodeBondingCurve.js';
+import { loadConfig } from '../src/infrastructure/config/configLoader.js';
+import type { BondingCurveClass, BondingCurveState } from '../src/shared/bondingCurveState.js';
 import {
   classifyBondingCurve,
   DEFAULT_ADDRESS,
-  decodeBondingCurve,
   WRAPPED_SOL_MINT,
-} from '../src/curveTracker/decodeBondingCurve.js';
-import { loadConfig } from '../src/infrastructure/config/configLoader.js';
-import type { BondingCurveClass, BondingCurveState } from '../src/shared/bondingCurveState.js';
+} from '../src/shared/bondingCurveState.js';
 
 const PUMP_PROGRAM = address('6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P');
 const OUTPUT = 'tests/fixtures/bonding-curve-accounts.json';

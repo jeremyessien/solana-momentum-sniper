@@ -2,13 +2,13 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
-import type { BondingCurveState } from '../shared/bondingCurveState.js';
 import {
+  type BondingCurveState,
   classifyBondingCurve,
   DEFAULT_ADDRESS,
-  decodeBondingCurve,
   WRAPPED_SOL_MINT,
-} from './decodeBondingCurve.js';
+} from '../shared/bondingCurveState.js';
+import { decodeBondingCurve } from './decodeBondingCurve.js';
 
 type Fixture = {
   readonly name: string;

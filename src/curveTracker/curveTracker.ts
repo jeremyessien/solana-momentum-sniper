@@ -3,7 +3,11 @@ import type {
   AccountSubscriptionEvent,
   SubscribeOutcome,
 } from '../infrastructure/solana/accountSubscriptionConnection.js';
-import type { BondingCurveState } from '../shared/bondingCurveState.js';
+import type {
+  CurveSnapshotObserved,
+  CurveTrackingEnded,
+  CurveTrackingEndReason,
+} from '../shared/curveTracking.js';
 import type { LaunchDetected } from '../shared/launchDetected.js';
 import { curveAddressOf } from './curveAddress.js';
 import { isMigrated } from './curveProgress.js';
@@ -13,31 +17,6 @@ export const TRACKING_WINDOW_MS = 30 * 60_000;
 export const SWEEP_INTERVAL_MS = 5_000;
 const INITIAL_READ_ATTEMPTS = 4;
 const BACKFILL_BATCH_SIZE = 100;
-
-export type CurveSnapshotObserved = {
-  readonly mint: string;
-  readonly curveAddress: string;
-  readonly slot: bigint;
-  readonly observedAt: Date;
-  readonly source: 'notification' | 'initial_read' | 'backfill';
-  readonly state: BondingCurveState;
-};
-
-export type CurveTrackingEndReason =
-  | 'window_elapsed'
-  | 'migrated'
-  | 'subscribe_failed'
-  | 'at_capacity'
-  | 'stopped';
-
-export type CurveTrackingEnded = {
-  readonly mint: string;
-  readonly curveAddress: string;
-  readonly reason: CurveTrackingEndReason;
-  readonly endedAt: Date;
-  readonly snapshots: number;
-  readonly decodeFailures: number;
-};
 
 export type CurveTrackerEvent =
   | { readonly type: 'snapshot'; readonly snapshot: CurveSnapshotObserved }

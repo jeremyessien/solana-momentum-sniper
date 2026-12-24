@@ -7,13 +7,10 @@ import {
 } from '../src/curveTracker/curveProgress.js';
 import {
   type CurveReadSource,
-  type CurveSnapshotObserved,
-  type CurveTrackingEnded,
   createCurveTracker,
   type FetchCurveAccounts,
   type FetchedAccount,
 } from '../src/curveTracker/curveTracker.js';
-import { classifyBondingCurve } from '../src/curveTracker/decodeBondingCurve.js';
 import {
   checkLaunchConstants,
   decodePumpGlobal,
@@ -32,6 +29,8 @@ import {
   type RpcSocket,
 } from '../src/infrastructure/solana/accountSubscriptionConnection.js';
 import { heliusEndpoints, redactApiKey } from '../src/infrastructure/solana/heliusEndpoints.js';
+import { classifyBondingCurve } from '../src/shared/bondingCurveState.js';
+import type { CurveSnapshotObserved, CurveTrackingEnded } from '../src/shared/curveTracking.js';
 
 const TRACKING_WINDOW_MS = 120_000;
 const RPC_TIMEOUT_MS = 10_000;

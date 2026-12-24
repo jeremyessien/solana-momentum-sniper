@@ -5,11 +5,11 @@ import { getAddressDecoder } from '@solana/kit';
 import { describe, expect, test } from 'vitest';
 import type { Clock } from '../infrastructure/clock/clock.js';
 import type { SubscribeOutcome } from '../infrastructure/solana/accountSubscriptionConnection.js';
+import type { CurveSnapshotObserved } from '../shared/curveTracking.js';
 import type { LaunchDetected } from '../shared/launchDetected.js';
 import { curveAddressOf } from './curveAddress.js';
 import {
   type CurveReadSource,
-  type CurveSnapshotObserved,
   type CurveTrackerEvent,
   createCurveTracker,
   type FetchedAccount,
