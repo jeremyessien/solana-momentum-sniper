@@ -52,6 +52,8 @@ Each Pump.fun coin has one small on-chain account, the bonding curve, that recor
 | Curve completions seen | 7 (5 Mayhem; 2 priced in another Pump.fun token) |
 | PumpPortal migration events for those 7 | 5. The 2 non-SOL-quoted coins were never reported. |
 
+*Amended by #56 (24 December 2026).* The 34% above counted only WebSocket traffic, and launch volume has since grown to about 15 a minute. With the 30-minute window full, traffic measured 0.68–0.82 MB/min, which is about 590k–710k credits a month. On top of that, each launch costs one `getMultipleAccounts` read, and Helius bills every RPC call at 1 credit. That's about 650k more, so the total is roughly 1.25M–1.36M against the free 1M, and the free plan cannot buy more. Most of a coin's updates come early (86% within 5 minutes, 93% within 10), so a shorter window saves little. Mayhem coins are 74% of launches and 69% of updates, and PumpPortal's `is_mayhem_mode` matched the chain on 61 of 61 live launches. The observer therefore skips Mayhem launches at the PumpPortal frame (`TRACK_MAYHEM_COINS` in `runObserver.ts`), which should bring it to about 35–40% of the free credits.
+
 Decoder cross-check:
 
 - **Untraded coins.** On two coins with no trades yet, the decoded virtual reserves matched PumpPortal's figures to the last digit.
@@ -68,7 +70,7 @@ One subscription per tracked coin, opened at detection and closed at completion 
   - Event-driven: one push per trade.
   - Exact state, decoded locally.
   - Volume is bounded by what we choose to track.
-  - Measured at 34% of the free tier.
+  - Measured at 34% of the free tier on 21 December; about 125–136% with reads and 24 December volume, about 35–40% once Mayhem is skipped (#56).
   - Uses only a standard Solana method, so any provider works.
 - *Cons:*
   - We manage hundreds of subscriptions, including re-subscribing after a drop.
@@ -206,7 +208,7 @@ Once the composition root is wired up, startup will fail loudly if any of the fo
 | `getMultipleAccounts` limited to 100 addresses | Kit API docs | 90% |
 | Helius free: 5 connections × 1,000 subscriptions, 20 credits/MB | Provider docs via research agent; not load-tested | 80% |
 | SQLite `auto_vacuum` must precede `journal_mode=WAL` | Tested both orders on better-sqlite3 12.9.0: WAL first gives 0, vacuum first gives 2 | 98% |
-| Free tier fits at normal volume | One measured hour, 3× headroom | 75% |
+| Free tier fits at normal volume | It did not, once reads were counted (#56). With Mayhem skipped: about 35–40% of the free credits, estimated from 24 December traffic and launch rate | 70% |
 | Early progress predicts graduation | Not yet tested on fresh data | Unknown; this is what v2 is for |
 
 ## Keep / rebuild / delete (from the 21 December audit)

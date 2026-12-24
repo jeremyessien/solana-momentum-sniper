@@ -16,6 +16,7 @@ export type SummaryInput = {
   };
   readonly heliusBytes: number;
   readonly heliusCalls: number;
+  readonly mayhemSkipped: number;
 };
 
 const number = (n: number): string => n.toLocaleString('en-US');
@@ -38,6 +39,7 @@ export const formatDailySummary = (input: SummaryInput): string => {
   return [
     `📊 Daily summary, ${input.from.toISOString().slice(0, 16)} to ${input.to.toISOString().slice(0, 16)} UTC`,
     `Launches: ${number(launches)}${launches > 0 ? ` (${classes})` : ''}`,
+    `Mayhem launches skipped: ${number(input.mayhemSkipped)}`,
     `Migrated: ${number(counts.migratedWhileTracked)} of our launches within the tracking window, ${number(counts.migrationsReported)} reported by PumpPortal in all`,
     `Snapshots: ${number(snapshots.written)} written, ${number(snapshots.dropped)} dropped, ${number(snapshots.refused)} refused`,
     `Feed gaps: ${gaps}`,
