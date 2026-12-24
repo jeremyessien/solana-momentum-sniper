@@ -17,15 +17,14 @@ import {
 const healthy = (nowMs: number, overrides: Partial<Observation> = {}): Observation => ({
   nowMs,
   startedAtMs: 0,
-  lastLaunchAtMs: nowMs,
+  lastCreatedLaunchAtMs: nowMs,
   lastNotificationAtMs: nowMs,
-  tracking: 10,
+  blocks: 23,
   heliusDownSinceMs: undefined,
-  pumpPortalDownSinceMs: undefined,
   heliusBytes: 0,
   heliusCalls: 0,
   dataErrors: 0,
-  trackingFailures: 0,
+  refusedSubscriptions: 0,
   ...overrides,
 });
 
@@ -46,30 +45,36 @@ describe('no launches', () => {
   test('fires once after 10 quiet minutes, stays quiet while it lasts, clears on the next launch', () => {
     const messages = run([
       healthy(1 * MIN),
-      healthy(NO_LAUNCHES_MS + 1 * MIN - 1, { lastLaunchAtMs: 1 * MIN }),
-      healthy(NO_LAUNCHES_MS + 1 * MIN, { lastLaunchAtMs: 1 * MIN }),
-      healthy(NO_LAUNCHES_MS + 5 * MIN, { lastLaunchAtMs: 1 * MIN }),
+      healthy(NO_LAUNCHES_MS + 1 * MIN - 1, { lastCreatedLaunchAtMs: 1 * MIN }),
+      healthy(NO_LAUNCHES_MS + 1 * MIN, { lastCreatedLaunchAtMs: 1 * MIN }),
+      healthy(NO_LAUNCHES_MS + 5 * MIN, { lastCreatedLaunchAtMs: 1 * MIN }),
       healthy(NO_LAUNCHES_MS + 6 * MIN),
     ]);
 
     expect(messages).toEqual([
       [],
       [],
-      ['🚨 no launches from PumpPortal for 10 min'],
+      ['🚨 no new curve seen in its creation slot for 10 min'],
       [],
-      ['✅ launches are coming in again'],
+      ['✅ new curves are coming in again'],
     ]);
   });
 
   test('counts from start-up when nothing has launched yet', () => {
-    expect(run([healthy(NO_LAUNCHES_MS, { lastLaunchAtMs: undefined })])).toEqual([
-      ['🚨 no launches from PumpPortal for 10 min'],
+    expect(run([healthy(NO_LAUNCHES_MS, { lastCreatedLaunchAtMs: undefined })])).toEqual([
+      ['🚨 no new curve seen in its creation slot for 10 min'],
     ]);
   });
 
-  test('stays silent while PumpPortal itself is down, since that alarm covers it', () => {
+  test('fires even when no creation block is subscribed, since that is never healthy', () => {
+    expect(run([healthy(NO_LAUNCHES_MS, { lastCreatedLaunchAtMs: undefined, blocks: 0 })])).toEqual(
+      [['🚨 no new curve seen in its creation slot for 10 min']],
+    );
+  });
+
+  test('stays silent while Helius itself is down, since that alarm covers it', () => {
     const [messages] = run([
-      healthy(NO_LAUNCHES_MS, { lastLaunchAtMs: 0, pumpPortalDownSinceMs: NO_LAUNCHES_MS - 1 }),
+      healthy(NO_LAUNCHES_MS, { lastCreatedLaunchAtMs: 0, heliusDownSinceMs: NO_LAUNCHES_MS - 1 }),
     ]);
 
     expect(messages).toEqual([]);
@@ -77,33 +82,31 @@ describe('no launches', () => {
 });
 
 describe('no notifications', () => {
-  test('fires after 3 quiet minutes while curves are tracked, and clears on the next update', () => {
+  test('fires after 3 quiet minutes while blocks are subscribed, and clears on the next update', () => {
     const messages = run([
       healthy(NO_NOTIFICATIONS_MS - 1, { lastNotificationAtMs: 0 }),
-      healthy(NO_NOTIFICATIONS_MS, { lastNotificationAtMs: 0, tracking: 42 }),
+      healthy(NO_NOTIFICATIONS_MS, { lastNotificationAtMs: 0, blocks: 21 }),
       healthy(NO_NOTIFICATIONS_MS + MIN),
     ]);
 
     expect(messages).toEqual([
       [],
-      ['🚨 tracking 42 curves but no Helius update for 3 min'],
+      ['🚨 21 creation blocks subscribed but no Helius update for 3 min'],
       ['✅ Helius curve updates are coming in again'],
     ]);
   });
 
-  test('says nothing when no curves are tracked', () => {
-    expect(
-      run([healthy(NO_NOTIFICATIONS_MS * 5, { lastNotificationAtMs: 0, tracking: 0 })]),
-    ).toEqual([[]]);
+  test('fires when no block is subscribed, saying so', () => {
+    expect(run([healthy(NO_NOTIFICATIONS_MS, { lastNotificationAtMs: 0, blocks: 0 })])).toEqual([
+      ['🚨 0 creation blocks subscribed but no Helius update for 3 min'],
+    ]);
   });
 });
 
-describe('feeds down', () => {
-  test.each([
-    ['heliusDownSinceMs', 'Helius'],
-    ['pumpPortalDownSinceMs', 'PumpPortal'],
-  ] as const)('%s: fires after 2 minutes down and clears after 2 minutes back', (field, label) => {
-    const down = (nowMs: number) => healthy(nowMs, { [field]: 0 });
+describe('Helius down', () => {
+  test('fires after 2 minutes down and clears after 2 minutes back', () => {
+    const label = 'Helius';
+    const down = (nowMs: number) => healthy(nowMs, { heliusDownSinceMs: 0 });
     const messages = run([
       down(FEED_DOWN_MS - 1),
       down(FEED_DOWN_MS),
@@ -233,90 +236,78 @@ describe('data errors', () => {
   });
 });
 
-describe('tracking failures', () => {
-  test('every subscription refused raises an alarm even though nothing is left to go quiet', () => {
-    const refused = { tracking: 0, lastNotificationAtMs: undefined };
+describe('refused subscriptions', () => {
+  test('refusals are reported at most once an hour, with the count since the last report', () => {
     const messages = run([
-      healthy(MIN, { ...refused, trackingFailures: 3 }),
-      healthy(2 * MIN, { ...refused, trackingFailures: 40 }),
-      healthy(MIN + DATA_ERROR_REPEAT_MS, { ...refused, trackingFailures: 900 }),
+      healthy(MIN, { refusedSubscriptions: 3 }),
+      healthy(2 * MIN, { refusedSubscriptions: 40 }),
+      healthy(MIN + DATA_ERROR_REPEAT_MS, { refusedSubscriptions: 900 }),
     ]);
 
     expect(messages).toEqual([
-      ['🚨 Helius refused to track 3 more coins (check the logs)'],
+      ['🚨 Helius refused 3 more creation block subscriptions (check the logs)'],
       [],
-      ['🚨 Helius refused to track 897 more coins (check the logs)'],
+      ['🚨 Helius refused 897 more creation block subscriptions (check the logs)'],
     ]);
   });
 
   test('are counted apart from data errors, each with its own hourly limit', () => {
     const messages = run([
       healthy(MIN, { dataErrors: 1 }),
-      healthy(2 * MIN, { dataErrors: 1, trackingFailures: 2 }),
+      healthy(2 * MIN, { dataErrors: 1, refusedSubscriptions: 2 }),
     ]);
 
     expect(messages).toEqual([
       ['🚨 1 new decode failures or invariant violations (check the logs)'],
-      ['🚨 Helius refused to track 2 more coins (check the logs)'],
+      ['🚨 Helius refused 2 more creation block subscriptions (check the logs)'],
     ]);
   });
 });
 
 describe('when a check cannot be judged', () => {
-  test('a PumpPortal outage neither clears the launch alarm nor counts as silence afterwards', () => {
-    const quiet = { lastLaunchAtMs: 0 };
+  test('a Helius outage neither clears the launch alarm nor counts as silence afterwards', () => {
+    const quiet = { lastCreatedLaunchAtMs: 0 };
     const messages = run([
       healthy(NO_LAUNCHES_MS + MIN, quiet),
       healthy(NO_LAUNCHES_MS + 2 * MIN, {
         ...quiet,
-        pumpPortalDownSinceMs: NO_LAUNCHES_MS + 2 * MIN,
+        heliusDownSinceMs: NO_LAUNCHES_MS + 2 * MIN,
       }),
       healthy(NO_LAUNCHES_MS + 30 * MIN, {
         ...quiet,
-        pumpPortalDownSinceMs: NO_LAUNCHES_MS + 2 * MIN,
+        heliusDownSinceMs: NO_LAUNCHES_MS + 2 * MIN,
       }),
       healthy(NO_LAUNCHES_MS + 31 * MIN, quiet),
-      healthy(NO_LAUNCHES_MS + 32 * MIN, { lastLaunchAtMs: NO_LAUNCHES_MS + 32 * MIN }),
+      healthy(NO_LAUNCHES_MS + 32 * MIN, { lastCreatedLaunchAtMs: NO_LAUNCHES_MS + 32 * MIN }),
     ]);
 
-    expect(
-      messages.map((m) => m.filter((text) => !text.includes('PumpPortal connection'))),
-    ).toEqual([
-      ['🚨 no launches from PumpPortal for 11 min'],
+    expect(messages.map((m) => m.filter((text) => !text.includes('Helius connection')))).toEqual([
+      ['🚨 no new curve seen in its creation slot for 11 min'],
       [],
       [],
       [],
-      ['✅ launches are coming in again'],
+      ['✅ new curves are coming in again'],
     ]);
   });
 
   test('after a long outage the quiet time starts again when the feed comes back', () => {
-    const quiet = { lastLaunchAtMs: 0 };
+    const quiet = { lastCreatedLaunchAtMs: 0 };
     const back = 40 * MIN;
     const messages = run([
-      healthy(MIN, { ...quiet, pumpPortalDownSinceMs: MIN }),
-      healthy(back - MIN, { ...quiet, pumpPortalDownSinceMs: MIN }),
+      healthy(MIN, { ...quiet, heliusDownSinceMs: MIN }),
+      healthy(back - MIN, { ...quiet, heliusDownSinceMs: MIN }),
       healthy(back, quiet),
       healthy(back + NO_LAUNCHES_MS - 1, quiet),
       healthy(back + NO_LAUNCHES_MS, quiet),
     ]);
 
-    const launchAlarms = messages.map((m) => m.filter((text) => text.includes('launches')));
+    const launchAlarms = messages.map((m) => m.filter((text) => text.includes('creation slot')));
 
-    expect(launchAlarms.slice(2)).toEqual([[], [], ['🚨 no launches from PumpPortal for 10 min']]);
-  });
-
-  test('a stretch with nothing tracked does not count as Helius silence', () => {
-    const messages = run([
-      healthy(35 * MIN, { lastNotificationAtMs: undefined, tracking: 0 }),
-      healthy(35 * MIN + 30_000, { lastNotificationAtMs: undefined, tracking: 1 }),
-      healthy(35 * MIN + 30_000 + NO_NOTIFICATIONS_MS, {
-        lastNotificationAtMs: undefined,
-        tracking: 1,
-      }),
+    expect(launchAlarms.slice(2)).toEqual([
+      [],
+      [],
+      ['🚨 no new curve seen in its creation slot for 10 min'],
     ]);
-
-    expect(messages).toEqual([[], [], ['🚨 tracking 1 curves but no Helius update for 3 min']]);
   });
 
   test('a Helius drop does not clear the update alarm', () => {

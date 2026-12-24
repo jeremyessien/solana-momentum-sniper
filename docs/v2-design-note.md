@@ -4,6 +4,8 @@
 
 Draft, 21 December 2026 (issue #36, tracked by #37). This note proposes a rebuild of the observation pipeline. It supersedes the shape analysis in `detection-restore-design-note.md`. If it is accepted, the next step is ADR-010, which supersedes ADR-006 (enrichment readiness signal). Every factual claim below carries a confidence figure and the evidence behind it. "Verified" means we tested it against live data or source code on 21 December 2026; anything else is labelled.
 
+*Amended by #79 (24 December 2026).* Launches no longer come from PumpPortal, and curves are no longer tracked one subscription each. PumpPortal never sent coins created by version-1 transactions, which were 41–61% of standard launches in two 10-minute counts. `v3-chain-detection-design-note.md` replaces both parts. The store, the decoder and the watchdog described here carry on.
+
 ## Why v2 exists
 
 Five facts changed between May and December 2026. Together they make v1's design unfixable without a rebuild.

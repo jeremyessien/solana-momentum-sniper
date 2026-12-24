@@ -2,16 +2,18 @@ import { describe, expect, test } from 'vitest';
 import type { Clock } from '../clock/clock.js';
 import { createLogger } from '../logger/logger.js';
 import {
-  type AccountSubscriptionEvent,
   type ConnectRpcSocket,
-  createAccountSubscriptionConnection,
+  createProgramSubscriptionConnection,
+  type ProgramSubscriptionEvent,
   type RpcSocketEvent,
   type RpcSocketListener,
   WATCHDOG_INTERVAL_MS,
-} from './accountSubscriptionConnection.js';
+} from './programSubscriptionConnection.js';
 
-const CURVE_A = 'EKcQyNjUDAqyKNhyA5NxP3HeorLfN9TRQFD9PcF7Wjd6';
-const CURVE_B = 'Do5ZfrSh81xwmMvf4Uu9eu92ct1D4MHhodRoXqMDFbHP';
+const BLOCK_A = 7n;
+const BLOCK_B = 8n;
+const CURVE = 'EKcQyNjUDAqyKNhyA5NxP3HeorLfN9TRQFD9PcF7Wjd6';
+const paramsFor = (key: bigint): unknown[] => [`program-for-${key}`, { encoding: 'base64+zstd' }];
 
 type SentRequest = { id: number; method: string; params: unknown[] };
 
@@ -24,9 +26,9 @@ type FakeSocket = {
 
 const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
-const setup = (options: { maxSubscriptions?: number; failSend?: boolean } = {}) => {
+const setup = (options: { failSend?: boolean } = {}) => {
   const sockets: FakeSocket[] = [];
-  const events: AccountSubscriptionEvent[] = [];
+  const events: ProgramSubscriptionEvent[] = [];
   const sleepCalls: number[] = [];
   const logLines: string[] = [];
   const feed: string[] = [];
@@ -89,14 +91,14 @@ const setup = (options: { maxSubscriptions?: number; failSend?: boolean } = {}) 
     };
   };
 
-  const connection = createAccountSubscriptionConnection({
+  const connection = createProgramSubscriptionConnection({
     clock,
     logger: createLogger(
       { level: 'info', isDevelopment: false },
       { write: (line: string) => logLines.push(line) },
     ),
     url: 'wss://example.invalid/',
-    maxSubscriptions: options.maxSubscriptions ?? 900,
+    paramsFor,
     onEvent: (event) => events.push(event),
     onDropped: (date) => feed.push(`dropped ${at(date)}`),
     onRestored: (date) => feed.push(`restored ${at(date)}`),
@@ -114,20 +116,20 @@ const setup = (options: { maxSubscriptions?: number; failSend?: boolean } = {}) 
     if (found === undefined) throw new Error(`no socket ${index}`);
     return found;
   };
-  const subscribeRequestFor = (index: number, address: string): SentRequest => {
+  const subscribeRequestFor = (index: number, key: bigint): SentRequest => {
     const found = socket(index)
       .requests()
-      .find((r) => r.method === 'accountSubscribe' && r.params[0] === address);
-    if (found === undefined) throw new Error(`no subscribe for ${address}`);
+      .find((r) => r.method === 'programSubscribe' && r.params[0] === `program-for-${key}`);
+    if (found === undefined) throw new Error(`no subscribe for ${key}`);
     return found;
   };
-  const notify = (index: number, subscription: number, slot: number, data: unknown): void =>
+  const notify = (index: number, subscription: number, slot: number, account: unknown): void =>
     socket(index).emit({
       type: 'message',
       data: JSON.stringify({
         jsonrpc: '2.0',
-        method: 'accountNotification',
-        params: { subscription, result: { context: { slot }, value: data } },
+        method: 'programNotification',
+        params: { subscription, result: { context: { slot }, value: { pubkey: CURVE, account } } },
       }),
     });
   const tickWatchdog = async (): Promise<void> => {
@@ -159,102 +161,120 @@ const setup = (options: { maxSubscriptions?: number; failSend?: boolean } = {}) 
   };
 };
 
-const openWith = async (harness: ReturnType<typeof setup>, ...addresses: string[]) => {
-  for (const address of addresses) harness.connection.subscribe(address);
+const openWith = async (harness: ReturnType<typeof setup>, ...keys: bigint[]) => {
+  for (const key of keys) harness.connection.subscribe(key);
   harness.socket(0).emit({ type: 'open' });
   await flush();
 };
 
 describe('subscribing', () => {
-  test('on open it subscribes every wanted account, base64 at confirmed, and reports them', async () => {
+  test('on open it subscribes every wanted key with its params, and reports them', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A, CURVE_B);
+    await openWith(harness, BLOCK_A, BLOCK_B);
 
     expect(harness.socket(0).requests()).toEqual([
       expect.objectContaining({
-        method: 'accountSubscribe',
-        params: [CURVE_A, { encoding: 'base64', commitment: 'confirmed' }],
+        method: 'programSubscribe',
+        params: paramsFor(BLOCK_A),
       }),
       expect.objectContaining({
-        method: 'accountSubscribe',
-        params: [CURVE_B, { encoding: 'base64', commitment: 'confirmed' }],
+        method: 'programSubscribe',
+        params: paramsFor(BLOCK_B),
       }),
     ]);
-    expect(harness.events).toEqual([{ type: 'resubscribed', addresses: [CURVE_A, CURVE_B] }]);
+    expect(harness.events).toEqual([{ type: 'resubscribed', keys: [BLOCK_A, BLOCK_B] }]);
     await harness.stop();
   });
 
-  test('each account is reported subscribed on its own reply; one missing reply holds up nothing', async () => {
+  test('each key is reported subscribed on its own reply; one missing reply holds up nothing', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A, CURVE_B);
-    harness.socket(0).reply(harness.subscribeRequestFor(0, CURVE_A).id, { result: 11 });
+    await openWith(harness, BLOCK_A, BLOCK_B);
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_A).id, { result: 11 });
 
     expect(harness.events).toEqual([
-      { type: 'resubscribed', addresses: [CURVE_A, CURVE_B] },
-      { type: 'subscribed', address: CURVE_A },
+      { type: 'resubscribed', keys: [BLOCK_A, BLOCK_B] },
+      { type: 'subscribed', key: BLOCK_A },
     ]);
     await harness.stop();
   });
 
-  test('an account subscribed while open is reported as subscribed once the server confirms', async () => {
+  test('a key subscribed while open is reported as subscribed once the server confirms', async () => {
     const harness = setup();
     await openWith(harness);
-    harness.connection.subscribe(CURVE_A);
+    harness.connection.subscribe(BLOCK_A);
     expect(harness.events.filter((e) => e.type === 'subscribed')).toEqual([]);
 
-    harness.socket(0).reply(harness.subscribeRequestFor(0, CURVE_A).id, { result: 11 });
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_A).id, { result: 11 });
 
-    expect(harness.events.at(-1)).toEqual({ type: 'subscribed', address: CURVE_A });
+    expect(harness.events.at(-1)).toEqual({ type: 'subscribed', key: BLOCK_A });
     await harness.stop();
   });
 
-  test('subscribing while open sends at once; a repeat or a full connection is refused', async () => {
-    const harness = setup({ maxSubscriptions: 1 });
+  test('subscribing while open sends at once, and a repeat sends nothing', async () => {
+    const harness = setup();
     await openWith(harness);
 
-    expect(harness.connection.subscribe(CURVE_A)).toBe('subscribed');
-    expect(harness.connection.subscribe(CURVE_A)).toBe('already_subscribed');
-    expect(harness.connection.subscribe(CURVE_B)).toBe('at_capacity');
+    harness.connection.subscribe(BLOCK_A);
+    harness.connection.subscribe(BLOCK_A);
     expect(harness.socket(0).requests()).toHaveLength(1);
-    expect(harness.connection.subscribedCount()).toBe(1);
+    expect(harness.connection.subscribed()).toEqual([BLOCK_A]);
     await harness.stop();
   });
 
-  test('a notification reaches the right account with its slot as bigint and its data', async () => {
+  test('a notification reaches the right key with its account, slot as bigint and data', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A, CURVE_B);
-    harness.socket(0).reply(harness.subscribeRequestFor(0, CURVE_A).id, { result: 11 });
-    harness.socket(0).reply(harness.subscribeRequestFor(0, CURVE_B).id, { result: 12 });
+    await openWith(harness, BLOCK_A, BLOCK_B);
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_A).id, { result: 11 });
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_B).id, { result: 12 });
     harness.notify(0, 12, 485_000_001, { data: ['AQID', 'base64'] });
 
     expect(harness.events.at(-1)).toEqual({
       type: 'notification',
-      address: CURVE_B,
+      key: BLOCK_B,
+      account: CURVE,
       slot: 485_000_001n,
       dataBase64: 'AQID',
     });
     await harness.stop();
   });
 
-  test('an account that does not exist yet is reported with no data', async () => {
+  test('an account without data is reported with no data', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A);
-    harness.socket(0).reply(harness.subscribeRequestFor(0, CURVE_A).id, { result: 11 });
+    await openWith(harness, BLOCK_A);
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_A).id, { result: 11 });
     harness.notify(0, 11, 5, null);
 
     expect(harness.events.at(-1)).toEqual({
       type: 'notification',
-      address: CURVE_A,
+      key: BLOCK_A,
+      account: CURVE,
       slot: 5n,
       dataBase64: null,
     });
     await harness.stop();
   });
 
+  test('a notification that names no account is dropped', async () => {
+    const harness = setup();
+    await openWith(harness, BLOCK_A);
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_A).id, { result: 11 });
+    harness.socket(0).emit({
+      type: 'message',
+      data: JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'programNotification',
+        params: { subscription: 11, result: { context: { slot: 5 }, value: { account: null } } },
+      }),
+    });
+
+    expect(harness.events.filter((e) => e.type === 'notification')).toHaveLength(0);
+    await harness.stop();
+  });
+
   test('notifications for unknown subscriptions or without a usable slot are dropped', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A);
-    harness.socket(0).reply(harness.subscribeRequestFor(0, CURVE_A).id, { result: 11 });
+    await openWith(harness, BLOCK_A);
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_A).id, { result: 11 });
     harness.notify(0, 99, 5, { data: ['AQID', 'base64'] });
     harness.notify(0, 11, 2 ** 60, { data: ['AQID', 'base64'] });
     harness.socket(0).emit({ type: 'message', data: 'not json' });
@@ -265,26 +285,27 @@ describe('subscribing', () => {
 
   test('a failed subscribe is reported and frees the slot so it can be retried', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A);
+    await openWith(harness, BLOCK_A);
     harness
       .socket(0)
-      .reply(harness.subscribeRequestFor(0, CURVE_A).id, { error: { message: 'rate limited' } });
+      .reply(harness.subscribeRequestFor(0, BLOCK_A).id, { error: { message: 'rate limited' } });
 
     expect(harness.events.filter((e) => e.type === 'subscribe_failed')).toEqual([
-      { type: 'subscribe_failed', address: CURVE_A, reason: 'rate limited' },
+      { type: 'subscribe_failed', key: BLOCK_A, reason: 'rate limited' },
     ]);
-    expect(harness.connection.subscribedCount()).toBe(0);
-    expect(harness.connection.subscribe(CURVE_A)).toBe('subscribed');
+    expect(harness.connection.subscribed()).toHaveLength(0);
+    harness.connection.subscribe(BLOCK_A);
+    expect(harness.connection.subscribed()).toEqual([BLOCK_A]);
     await harness.stop();
   });
 
   test('a subscription id that is not a safe integer is refused rather than kept', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A);
-    harness.socket(0).reply(harness.subscribeRequestFor(0, CURVE_A).id, { result: 2 ** 60 });
+    await openWith(harness, BLOCK_A);
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_A).id, { result: 2 ** 60 });
 
     expect(harness.events.filter((e) => e.type === 'subscribe_failed')).toEqual([
-      expect.objectContaining({ address: CURVE_A }),
+      expect.objectContaining({ key: BLOCK_A }),
     ]);
     await harness.stop();
   });
@@ -293,98 +314,99 @@ describe('subscribing', () => {
 describe('unsubscribing never leaks a subscription', () => {
   test('subscribing again while the first request is pending sends nothing new and keeps its reply', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A);
-    const first = harness.subscribeRequestFor(0, CURVE_A);
-    harness.connection.unsubscribe(CURVE_A);
-    harness.connection.subscribe(CURVE_A);
+    await openWith(harness, BLOCK_A);
+    const first = harness.subscribeRequestFor(0, BLOCK_A);
+    harness.connection.unsubscribe(BLOCK_A);
+    harness.connection.subscribe(BLOCK_A);
     harness.socket(0).reply(first.id, { result: 11 });
 
     expect(
       harness
         .socket(0)
         .requests()
-        .filter((r) => r.method === 'accountSubscribe'),
+        .filter((r) => r.method === 'programSubscribe'),
     ).toHaveLength(1);
     expect(
       harness
         .socket(0)
         .requests()
-        .filter((r) => r.method === 'accountUnsubscribe'),
+        .filter((r) => r.method === 'programUnsubscribe'),
     ).toEqual([]);
     harness.notify(0, 11, 3, { data: ['AQID', 'base64'] });
-    expect(harness.events.at(-1)).toMatchObject({ type: 'notification', address: CURVE_A });
+    expect(harness.events.at(-1)).toMatchObject({ type: 'notification', key: BLOCK_A });
     await harness.stop();
   });
 
   test('when that pending request fails after a renewed subscribe, it is sent again instead of failing', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A);
-    const first = harness.subscribeRequestFor(0, CURVE_A);
-    harness.connection.unsubscribe(CURVE_A);
-    harness.connection.subscribe(CURVE_A);
+    await openWith(harness, BLOCK_A);
+    const first = harness.subscribeRequestFor(0, BLOCK_A);
+    harness.connection.unsubscribe(BLOCK_A);
+    harness.connection.subscribe(BLOCK_A);
     harness.socket(0).reply(first.id, { error: { message: 'rate limited' } });
 
     expect(harness.events.filter((e) => e.type === 'subscribe_failed')).toEqual([]);
     const subscribes = harness
       .socket(0)
       .requests()
-      .filter((r) => r.method === 'accountSubscribe');
+      .filter((r) => r.method === 'programSubscribe');
     expect(subscribes).toHaveLength(2);
     harness.socket(0).reply(subscribes[1]?.id ?? -1, { result: 12 });
-    expect(harness.events.at(-1)).toEqual({ type: 'subscribed', address: CURVE_A });
+    expect(harness.events.at(-1)).toEqual({ type: 'subscribed', key: BLOCK_A });
     await harness.stop();
   });
 
-  test('a retry that fails as well is reported once, and the account can be tried again', async () => {
+  test('a retry that fails as well is reported once, and the key can be tried again', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A);
-    const first = harness.subscribeRequestFor(0, CURVE_A);
-    harness.connection.unsubscribe(CURVE_A);
-    harness.connection.subscribe(CURVE_A);
+    await openWith(harness, BLOCK_A);
+    const first = harness.subscribeRequestFor(0, BLOCK_A);
+    harness.connection.unsubscribe(BLOCK_A);
+    harness.connection.subscribe(BLOCK_A);
     harness.socket(0).reply(first.id, { error: { message: 'rate limited' } });
     const retry = harness
       .socket(0)
       .requests()
-      .filter((r) => r.method === 'accountSubscribe')
+      .filter((r) => r.method === 'programSubscribe')
       .at(-1);
     harness.socket(0).reply(retry?.id ?? -1, { error: { message: 'rate limited' } });
 
     expect(harness.events.filter((e) => e.type === 'subscribe_failed')).toHaveLength(1);
-    expect(harness.connection.subscribedCount()).toBe(0);
-    expect(harness.connection.subscribe(CURVE_A)).toBe('subscribed');
+    expect(harness.connection.subscribed()).toHaveLength(0);
+    harness.connection.subscribe(BLOCK_A);
+    expect(harness.connection.subscribed()).toEqual([BLOCK_A]);
     await harness.stop();
   });
 
   test('a request that fails after an unsubscribe with no renewal is dropped quietly', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A);
-    const first = harness.subscribeRequestFor(0, CURVE_A);
-    harness.connection.unsubscribe(CURVE_A);
+    await openWith(harness, BLOCK_A);
+    const first = harness.subscribeRequestFor(0, BLOCK_A);
+    harness.connection.unsubscribe(BLOCK_A);
     harness.socket(0).reply(first.id, { error: { message: 'rate limited' } });
     expect(
       harness
         .socket(0)
         .requests()
-        .filter((r) => r.method === 'accountSubscribe'),
+        .filter((r) => r.method === 'programSubscribe'),
     ).toHaveLength(1);
-    harness.connection.subscribe(CURVE_A);
+    harness.connection.subscribe(BLOCK_A);
 
     expect(harness.events.filter((e) => e.type === 'subscribe_failed')).toEqual([]);
     expect(
       harness
         .socket(0)
         .requests()
-        .filter((r) => r.method === 'accountSubscribe'),
+        .filter((r) => r.method === 'programSubscribe'),
     ).toHaveLength(2);
     await harness.stop();
   });
 
-  test('an account dropped while disconnected is not subscribed again on reconnect', async () => {
+  test('a key dropped while disconnected is not subscribed again on reconnect', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A, CURVE_B);
+    await openWith(harness, BLOCK_A, BLOCK_B);
     harness.socket(0).emit({ type: 'close' });
     await flush();
-    harness.connection.unsubscribe(CURVE_A);
+    harness.connection.unsubscribe(BLOCK_A);
     await flush();
     harness.socket(1).emit({ type: 'open' });
     await flush();
@@ -394,35 +416,35 @@ describe('unsubscribing never leaks a subscription', () => {
         .socket(1)
         .requests()
         .map((r) => r.params[0]),
-    ).toEqual([CURVE_B]);
+    ).toEqual([paramsFor(BLOCK_B)[0]]);
     await harness.stop();
   });
 
   test('after the reply, it unsubscribes the server id and drops later notifications', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A);
-    harness.socket(0).reply(harness.subscribeRequestFor(0, CURVE_A).id, { result: 11 });
-    harness.connection.unsubscribe(CURVE_A);
+    await openWith(harness, BLOCK_A);
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_A).id, { result: 11 });
+    harness.connection.unsubscribe(BLOCK_A);
     harness.notify(0, 11, 9, { data: ['AQID', 'base64'] });
 
     expect(harness.socket(0).requests().at(-1)).toMatchObject({
-      method: 'accountUnsubscribe',
+      method: 'programUnsubscribe',
       params: [11],
     });
     expect(harness.events.filter((e) => e.type === 'notification')).toHaveLength(0);
-    expect(harness.connection.subscribedCount()).toBe(0);
+    expect(harness.connection.subscribed()).toHaveLength(0);
     await harness.stop();
   });
 
   test('before the reply, the late reply is unsubscribed at once', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A);
-    const request = harness.subscribeRequestFor(0, CURVE_A);
-    harness.connection.unsubscribe(CURVE_A);
+    await openWith(harness, BLOCK_A);
+    const request = harness.subscribeRequestFor(0, BLOCK_A);
+    harness.connection.unsubscribe(BLOCK_A);
     harness.socket(0).reply(request.id, { result: 11 });
 
     expect(harness.socket(0).requests().at(-1)).toMatchObject({
-      method: 'accountUnsubscribe',
+      method: 'programUnsubscribe',
       params: [11],
     });
     await harness.stop();
@@ -430,31 +452,31 @@ describe('unsubscribing never leaks a subscription', () => {
 
   test('after an unsubscribe, subscribing again is a fresh request with its own id', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A);
-    harness.socket(0).reply(harness.subscribeRequestFor(0, CURVE_A).id, { result: 11 });
-    harness.connection.unsubscribe(CURVE_A);
-    harness.connection.subscribe(CURVE_A);
+    await openWith(harness, BLOCK_A);
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_A).id, { result: 11 });
+    harness.connection.unsubscribe(BLOCK_A);
+    harness.connection.subscribe(BLOCK_A);
     const second = harness
       .socket(0)
       .requests()
-      .filter((r) => r.method === 'accountSubscribe')
+      .filter((r) => r.method === 'programSubscribe')
       .at(-1);
     harness.socket(0).reply(second?.id ?? -1, { result: 12 });
     harness.notify(0, 11, 3, { data: ['AQID', 'base64'] });
     harness.notify(0, 12, 4, { data: ['AQID', 'base64'] });
 
     expect(harness.events.filter((e) => e.type === 'notification')).toEqual([
-      expect.objectContaining({ address: CURVE_A, slot: 4n }),
+      expect.objectContaining({ key: BLOCK_A, slot: 4n }),
     ]);
     await harness.stop();
   });
 });
 
 describe('reconnecting', () => {
-  test('a dropped socket is replaced and every wanted account is subscribed again', async () => {
+  test('a dropped socket is replaced and every wanted key is subscribed again', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A, CURVE_B);
-    harness.socket(0).reply(harness.subscribeRequestFor(0, CURVE_A).id, { result: 11 });
+    await openWith(harness, BLOCK_A, BLOCK_B);
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_A).id, { result: 11 });
     harness.socket(0).emit({ type: 'close' });
     await flush();
     await flush();
@@ -466,25 +488,25 @@ describe('reconnecting', () => {
         .socket(1)
         .requests()
         .map((r) => r.params[0]),
-    ).toEqual([CURVE_A, CURVE_B]);
-    expect(harness.events.at(-1)).toEqual({ type: 'resubscribed', addresses: [CURVE_A, CURVE_B] });
-    harness.socket(1).reply(harness.subscribeRequestFor(1, CURVE_B).id, { result: 22 });
-    expect(harness.events.at(-1)).toEqual({ type: 'subscribed', address: CURVE_B });
+    ).toEqual([paramsFor(BLOCK_A)[0], paramsFor(BLOCK_B)[0]]);
+    expect(harness.events.at(-1)).toEqual({ type: 'resubscribed', keys: [BLOCK_A, BLOCK_B] });
+    harness.socket(1).reply(harness.subscribeRequestFor(1, BLOCK_B).id, { result: 22 });
+    expect(harness.events.at(-1)).toEqual({ type: 'subscribed', key: BLOCK_B });
     await harness.stop();
   });
 
-  test('an account dropped while its subscribe is pending is unsubscribed on reply and never reported', async () => {
+  test('a key dropped while its subscribe is pending is unsubscribed on reply and never reported', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A, CURVE_B);
-    harness.connection.unsubscribe(CURVE_B);
-    harness.socket(0).reply(harness.subscribeRequestFor(0, CURVE_A).id, { result: 11 });
-    harness.socket(0).reply(harness.subscribeRequestFor(0, CURVE_B).id, { result: 12 });
+    await openWith(harness, BLOCK_A, BLOCK_B);
+    harness.connection.unsubscribe(BLOCK_B);
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_A).id, { result: 11 });
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_B).id, { result: 12 });
 
     expect(harness.events.filter((e) => e.type === 'subscribed')).toEqual([
-      { type: 'subscribed', address: CURVE_A },
+      { type: 'subscribed', key: BLOCK_A },
     ]);
     expect(harness.socket(0).requests().at(-1)).toMatchObject({
-      method: 'accountUnsubscribe',
+      method: 'programUnsubscribe',
       params: [12],
     });
     await harness.stop();
@@ -492,7 +514,7 @@ describe('reconnecting', () => {
 
   test('a restored connection logs how long it was down and how much it resubscribes', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A, CURVE_B);
+    await openWith(harness, BLOCK_A, BLOCK_B);
     harness.advance(10_000);
     harness.socket(0).emit({ type: 'close' });
     await flush();
@@ -511,7 +533,7 @@ describe('reconnecting', () => {
 
   test('an outage with several failed attempts is one gap from the first drop', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A);
+    await openWith(harness, BLOCK_A);
     harness.advance(1_000);
     harness.socket(0).emit({ type: 'close' });
     await flush();
@@ -530,7 +552,7 @@ describe('reconnecting', () => {
 
   test('a reconnect that stays up is not reported again on the next open', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A);
+    await openWith(harness, BLOCK_A);
     harness.socket(0).emit({ type: 'close' });
     await flush();
     await flush();
@@ -549,7 +571,7 @@ describe('reconnecting', () => {
 
   test('the first connection is not logged as restored', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A);
+    await openWith(harness, BLOCK_A);
 
     expect(harness.logLines.some((line) => line.includes('connection restored'))).toBe(false);
     expect(harness.feed).toEqual([]);
@@ -558,8 +580,8 @@ describe('reconnecting', () => {
 
   test('old subscription ids mean nothing on the new socket', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A);
-    harness.socket(0).reply(harness.subscribeRequestFor(0, CURVE_A).id, { result: 11 });
+    await openWith(harness, BLOCK_A);
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_A).id, { result: 11 });
     harness.socket(0).emit({ type: 'close' });
     await flush();
     await flush();
@@ -571,12 +593,12 @@ describe('reconnecting', () => {
     await harness.stop();
   });
 
-  test('an account added while disconnected waits for the next socket and is sent once', async () => {
+  test('a key added while disconnected waits for the next socket and is sent once', async () => {
     const harness = setup();
     await openWith(harness);
     harness.socket(0).emit({ type: 'close' });
     await flush();
-    harness.connection.subscribe(CURVE_A);
+    harness.connection.subscribe(BLOCK_A);
     await flush();
     harness.socket(1).emit({ type: 'open' });
     await flush();
@@ -586,21 +608,21 @@ describe('reconnecting', () => {
       harness
         .socket(1)
         .requests()
-        .filter((r) => r.method === 'accountSubscribe'),
+        .filter((r) => r.method === 'programSubscribe'),
     ).toHaveLength(1);
     await harness.stop();
   });
 
   test('a closed socket sends no more events', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A);
-    const request = harness.subscribeRequestFor(0, CURVE_A);
+    await openWith(harness, BLOCK_A);
+    const request = harness.subscribeRequestFor(0, BLOCK_A);
     harness.socket(0).emit({ type: 'close' });
     await flush();
     harness.socket(0).reply(request.id, { result: 11 });
     harness.notify(0, 11, 7, { data: ['AQID', 'base64'] });
 
-    expect(harness.events).toEqual([{ type: 'resubscribed', addresses: [CURVE_A] }]);
+    expect(harness.events).toEqual([{ type: 'resubscribed', keys: [BLOCK_A] }]);
     await harness.stop();
   });
 
@@ -631,23 +653,40 @@ describe('reconnecting', () => {
     await harness.stop();
   });
 
-  test('a subscribe whose send failed is sent again when the account is subscribed again', async () => {
+  test('a subscribe whose send failed is sent again when the key is subscribed again', async () => {
     const harness = setup();
     await openWith(harness);
     harness.failNextSend();
-    harness.connection.subscribe(CURVE_A);
-    harness.connection.unsubscribe(CURVE_A);
-    harness.connection.subscribe(CURVE_A);
+    harness.connection.subscribe(BLOCK_A);
+    harness.connection.unsubscribe(BLOCK_A);
+    harness.connection.subscribe(BLOCK_A);
 
     expect(harness.socket(0).requests()).toEqual([
-      expect.objectContaining({ method: 'accountSubscribe', params: [CURVE_A, expect.anything()] }),
+      expect.objectContaining({ method: 'programSubscribe', params: paramsFor(BLOCK_A) }),
     ]);
+    await harness.stop();
+  });
+
+  test('asking again for a key whose send failed sends it; once confirmed, asking again sends nothing', async () => {
+    const harness = setup();
+    await openWith(harness);
+    harness.failNextSend();
+    harness.connection.subscribe(BLOCK_A);
+    expect(harness.socket(0).requests()).toEqual([]);
+
+    harness.connection.subscribe(BLOCK_A);
+    const request = harness.subscribeRequestFor(0, BLOCK_A);
+    harness.socket(0).reply(request.id, { result: 11 });
+    harness.connection.subscribe(BLOCK_A);
+
+    expect(harness.socket(0).requests()).toHaveLength(1);
+    expect(harness.events.at(-1)).toEqual({ type: 'subscribed', key: BLOCK_A });
     await harness.stop();
   });
 
   test('a failure to send subscriptions on open reconnects', async () => {
     const harness = setup({ failSend: true });
-    harness.connection.subscribe(CURVE_A);
+    harness.connection.subscribe(BLOCK_A);
     harness.socket(0).emit({ type: 'open' });
     await flush();
     await flush();
@@ -681,7 +720,7 @@ describe('watchdog', () => {
     harness.advance(1);
     await harness.tickWatchdog();
     expect(harness.socket(0).requests()).toEqual([
-      expect.objectContaining({ method: 'accountUnsubscribe', params: [-1] }),
+      expect.objectContaining({ method: 'programUnsubscribe', params: [-1] }),
     ]);
     await harness.stop();
   });
@@ -748,7 +787,7 @@ describe('lifecycle and accounting', () => {
 
   test('stopping closes the socket, ends the watchdog and settles start', async () => {
     const harness = setup();
-    await openWith(harness, CURVE_A);
+    await openWith(harness, BLOCK_A);
     await harness.stop();
 
     expect(harness.socket(0).closeCount()).toBe(1);

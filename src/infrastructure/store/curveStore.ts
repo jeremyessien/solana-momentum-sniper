@@ -2,7 +2,6 @@ import type Database from 'better-sqlite3';
 import { classifyBondingCurve } from '../../shared/bondingCurveState.js';
 import type { CurveSnapshotObserved, CurveTrackingEnded } from '../../shared/curveTracking.js';
 import type { LaunchDetected } from '../../shared/launchDetected.js';
-import type { MigrationReported } from '../../shared/migrationReported.js';
 import type { Clock } from '../clock/clock.js';
 import type { Logger } from '../logger/logger.js';
 
@@ -11,7 +10,7 @@ export const MAX_BATCH_ROWS = 500;
 const MAX_FLUSH_ATTEMPTS = 2;
 const I64_MAX = 2n ** 63n - 1n;
 
-export type Feed = 'helius' | 'pumpportal';
+export type Feed = 'helius';
 
 export type CurveStoreStats = {
   readonly buffered: number;
@@ -21,9 +20,8 @@ export type CurveStoreStats = {
 };
 
 export type PeriodCounts = {
-  readonly launchesByClass: Readonly<Record<string, number>>;
+  readonly launchesByDetection: Readonly<Record<string, number>>;
   readonly migratedWhileTracked: number;
-  readonly migrationsReported: number;
   readonly gaps: readonly {
     readonly feed: Feed;
     readonly count: number;
@@ -37,7 +35,6 @@ export type CurveStore = {
   readonly recordLaunch: (launch: LaunchDetected) => void;
   readonly recordSnapshot: (snapshot: CurveSnapshotObserved) => void;
   readonly recordTrackingEnded: (ended: CurveTrackingEnded) => void;
-  readonly recordMigration: (migration: MigrationReported) => void;
   readonly recordFeedDropped: (feed: Feed, at: Date) => void;
   readonly recordFeedRestored: (feed: Feed, at: Date) => void;
   readonly flush: () => void;
@@ -82,20 +79,24 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
            snapshots_written = ?, snapshots_dropped = ?, snapshots_refused = ?
      WHERE id = ?
   `);
+  // A curve seen again after a restart keeps its first row, so its snapshots stay together.
   const insertLaunch = db.prepare(`
-    INSERT INTO launches (mint, internal_id, creator_wallet, detected_at_ms, session_id)
-    VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT (mint) DO NOTHING
+    INSERT INTO launches
+      (curve_address, internal_id, creator_wallet, detected_at_ms, session_id, detection, creation_slot)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (curve_address) DO NOTHING
   `);
-  const launchIdOf = db.prepare('SELECT id FROM launches WHERE mint = ?');
+  const launchIdOf = db.prepare('SELECT id FROM launches WHERE curve_address = ?');
   const describeCurve = db.prepare(
-    'UPDATE launches SET curve_address = ?, curve_class = ?, quote_mint = ? WHERE id = ?',
+    'UPDATE launches SET curve_class = ?, quote_mint = ? WHERE id = ?',
   );
+  // A curve picked up again after a restart adds to its row; the restart itself shows in sessions.
   const endLaunch = db.prepare(`
     UPDATE launches
-       SET curve_address = ?, ended_at_ms = ?, end_reason = ?,
-           snapshots_emitted = ?, decode_failures = ?
-     WHERE mint = ?
+       SET ended_at_ms = ?, end_reason = ?,
+           snapshots_emitted = coalesce(snapshots_emitted, 0) + ?,
+           decode_failures = coalesce(decode_failures, 0) + ?
+     WHERE curve_address = ?
   `);
   const insertSnapshot = db.prepare(`
     INSERT INTO curve_snapshots
@@ -103,10 +104,6 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
        real_token_reserves, real_quote_reserves, token_total_supply, complete)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT (launch_id, slot) DO NOTHING
-  `);
-  const insertMigration = db.prepare(`
-    INSERT INTO pump_migrations (mint, signature, reported_at_ms) VALUES (?, ?, ?)
-    ON CONFLICT (mint, signature) DO NOTHING
   `);
   const openFeedGap = db.prepare(
     'INSERT INTO feed_gaps (session_id, feed, dropped_at_ms) VALUES (?, ?, ?)',
@@ -116,16 +113,13 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
      WHERE session_id = ? AND feed = ? AND restored_at_ms IS NULL
   `);
 
-  const launchesByClass = db.prepare(`
-    SELECT coalesce(curve_class, 'unknown') AS class, count(*) AS n FROM launches
+  const launchesByDetection = db.prepare(`
+    SELECT detection, count(*) AS n FROM launches
      WHERE detected_at_ms >= ? AND detected_at_ms < ? GROUP BY 1
   `);
   const migratedCount = db.prepare(`
     SELECT count(*) AS n FROM launches
      WHERE end_reason = 'migrated' AND ended_at_ms >= ? AND ended_at_ms < ?
-  `);
-  const migrationsReported = db.prepare(`
-    SELECT count(*) AS n FROM pump_migrations WHERE reported_at_ms >= ? AND reported_at_ms < ?
   `);
   const gapTotals = db.prepare(`
     SELECT feed, count(*) AS n,
@@ -143,12 +137,7 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
         const { state } = snapshot;
         if (!launch.described && !describedNow.has(launch)) {
           describedNow.add(launch);
-          describeCurve.run(
-            snapshot.curveAddress,
-            classifyBondingCurve(state),
-            state.quoteMint,
-            launch.id,
-          );
+          describeCurve.run(classifyBondingCurve(state), state.quoteMint, launch.id);
         }
         inserted += insertSnapshot.run(
           launch.id,
@@ -205,7 +194,7 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
 
   const refuse = (snapshot: CurveSnapshotObserved, reason: string): void => {
     snapshotsRefused += 1;
-    logger.warn({ mint: snapshot.mint, reason }, 'snapshot refused');
+    logger.warn({ curveAddress: snapshot.curveAddress, reason }, 'snapshot refused');
   };
 
   return {
@@ -228,35 +217,33 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
     },
     recordLaunch: (launch) => {
       insertLaunch.run(
-        launch.mint,
+        launch.curveAddress,
         launch.internalId,
         launch.creatorWallet,
         launch.detectedAt.getTime(),
         requireSession(),
+        launch.detection,
+        launch.creationSlot,
       );
-      const row = launchIdOf.get(launch.mint) as { id: bigint };
-      launches.set(launch.mint, { id: row.id, described: false });
+      const row = launchIdOf.get(launch.curveAddress) as { id: bigint };
+      launches.set(launch.curveAddress, { id: row.id, described: false });
     },
     recordSnapshot: (snapshot) => {
-      const launch = launches.get(snapshot.mint);
-      if (launch === undefined) return refuse(snapshot, 'no launch recorded for this mint');
+      const launch = launches.get(snapshot.curveAddress);
+      if (launch === undefined) return refuse(snapshot, 'no launch recorded for this curve');
       if (!fitsColumns(snapshot)) return refuse(snapshot, 'value outside 64-bit range');
       buffer.push({ launch, snapshot });
       if (buffer.length >= MAX_BATCH_ROWS && failedAttempts === 0) flush();
     },
     recordTrackingEnded: (ended) => {
-      launches.delete(ended.mint);
+      launches.delete(ended.curveAddress);
       endLaunch.run(
-        ended.curveAddress,
         ended.endedAt.getTime(),
         ended.reason,
         ended.snapshots,
         ended.decodeFailures,
-        ended.mint,
+        ended.curveAddress,
       );
-    },
-    recordMigration: (migration) => {
-      insertMigration.run(migration.mint, migration.signature, migration.reportedAt.getTime());
     },
     recordFeedDropped: (feed, at) => {
       openFeedGap.run(requireSession(), feed, at.getTime());
@@ -284,18 +271,18 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
     }),
     countPeriod: (from, to) => {
       const range = [from.getTime(), to.getTime()] as const;
-      const classes = launchesByClass.all(...range) as { class: string; n: bigint }[];
+      const detections = launchesByDetection.all(...range) as { detection: string; n: bigint }[];
       const migrated = migratedCount.get(...range) as { n: bigint };
-      const reported = migrationsReported.get(...range) as { n: bigint };
       const gaps = gapTotals.all({
         from: range[0],
         to: range[1],
         session: requireSession(),
       }) as { feed: Feed; n: bigint; down_ms: bigint }[];
       return {
-        launchesByClass: Object.fromEntries(classes.map((row) => [row.class, Number(row.n)])),
+        launchesByDetection: Object.fromEntries(
+          detections.map((row) => [row.detection, Number(row.n)]),
+        ),
         migratedWhileTracked: Number(migrated.n),
-        migrationsReported: Number(reported.n),
         gaps: gaps.map((row) => ({
           feed: row.feed,
           count: Number(row.n),
