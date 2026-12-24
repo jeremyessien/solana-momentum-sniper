@@ -167,32 +167,19 @@ describe('subscribing', () => {
         params: [CURVE_B, { encoding: 'base64', commitment: 'confirmed' }],
       }),
     ]);
-    expect(harness.events).toEqual([]);
+    expect(harness.events).toEqual([{ type: 'resubscribed', addresses: [CURVE_A, CURVE_B] }]);
     await harness.stop();
   });
 
-  test('the resubscribed report waits for every reply and lists only accounts now active', async () => {
+  test('each account is reported subscribed on its own reply; one missing reply holds up nothing', async () => {
     const harness = setup();
     await openWith(harness, CURVE_A, CURVE_B);
     harness.socket(0).reply(harness.subscribeRequestFor(0, CURVE_A).id, { result: 11 });
-    expect(harness.events).toEqual([]);
-
-    harness
-      .socket(0)
-      .reply(harness.subscribeRequestFor(0, CURVE_B).id, { error: { message: 'rate limited' } });
 
     expect(harness.events).toEqual([
-      { type: 'subscribe_failed', address: CURVE_B, reason: 'rate limited' },
-      { type: 'resubscribed', addresses: [CURVE_A] },
+      { type: 'resubscribed', addresses: [CURVE_A, CURVE_B] },
+      { type: 'subscribed', address: CURVE_A },
     ]);
-    await harness.stop();
-  });
-
-  test('a connection that opens with nothing wanted reports an empty resubscribe at once', async () => {
-    const harness = setup();
-    await openWith(harness);
-
-    expect(harness.events).toEqual([{ type: 'resubscribed', addresses: [] }]);
     await harness.stop();
   });
 
@@ -259,7 +246,7 @@ describe('subscribing', () => {
     harness.notify(0, 11, 2 ** 60, { data: ['AQID', 'base64'] });
     harness.socket(0).emit({ type: 'message', data: 'not json' });
 
-    expect(harness.events).toHaveLength(1);
+    expect(harness.events.filter((e) => e.type === 'notification')).toHaveLength(0);
     await harness.stop();
   });
 
@@ -316,7 +303,7 @@ describe('unsubscribing never leaks a subscription', () => {
     await harness.stop();
   });
 
-  test('when that one pending request fails, the account is reported failed and can be tried again', async () => {
+  test('when that pending request fails after a renewed subscribe, it is sent again instead of failing', async () => {
     const harness = setup();
     await openWith(harness, CURVE_A);
     const first = harness.subscribeRequestFor(0, CURVE_A);
@@ -324,9 +311,52 @@ describe('unsubscribing never leaks a subscription', () => {
     harness.connection.subscribe(CURVE_A);
     harness.socket(0).reply(first.id, { error: { message: 'rate limited' } });
 
+    expect(harness.events.filter((e) => e.type === 'subscribe_failed')).toEqual([]);
+    const subscribes = harness
+      .socket(0)
+      .requests()
+      .filter((r) => r.method === 'accountSubscribe');
+    expect(subscribes).toHaveLength(2);
+    harness.socket(0).reply(subscribes[1]?.id ?? -1, { result: 12 });
+    expect(harness.events.at(-1)).toEqual({ type: 'subscribed', address: CURVE_A });
+    await harness.stop();
+  });
+
+  test('a retry that fails as well is reported once, and the account can be tried again', async () => {
+    const harness = setup();
+    await openWith(harness, CURVE_A);
+    const first = harness.subscribeRequestFor(0, CURVE_A);
+    harness.connection.unsubscribe(CURVE_A);
+    harness.connection.subscribe(CURVE_A);
+    harness.socket(0).reply(first.id, { error: { message: 'rate limited' } });
+    const retry = harness
+      .socket(0)
+      .requests()
+      .filter((r) => r.method === 'accountSubscribe')
+      .at(-1);
+    harness.socket(0).reply(retry?.id ?? -1, { error: { message: 'rate limited' } });
+
     expect(harness.events.filter((e) => e.type === 'subscribe_failed')).toHaveLength(1);
     expect(harness.connection.subscribedCount()).toBe(0);
     expect(harness.connection.subscribe(CURVE_A)).toBe('subscribed');
+    await harness.stop();
+  });
+
+  test('a request that fails after an unsubscribe with no renewal is dropped quietly', async () => {
+    const harness = setup();
+    await openWith(harness, CURVE_A);
+    const first = harness.subscribeRequestFor(0, CURVE_A);
+    harness.connection.unsubscribe(CURVE_A);
+    harness.socket(0).reply(first.id, { error: { message: 'rate limited' } });
+    expect(
+      harness
+        .socket(0)
+        .requests()
+        .filter((r) => r.method === 'accountSubscribe'),
+    ).toHaveLength(1);
+    harness.connection.subscribe(CURVE_A);
+
+    expect(harness.events.filter((e) => e.type === 'subscribe_failed')).toEqual([]);
     expect(
       harness
         .socket(0)
@@ -424,20 +454,22 @@ describe('reconnecting', () => {
         .requests()
         .map((r) => r.params[0]),
     ).toEqual([CURVE_A, CURVE_B]);
-    harness.socket(1).reply(harness.subscribeRequestFor(1, CURVE_A).id, { result: 21 });
-    harness.socket(1).reply(harness.subscribeRequestFor(1, CURVE_B).id, { result: 22 });
     expect(harness.events.at(-1)).toEqual({ type: 'resubscribed', addresses: [CURVE_A, CURVE_B] });
+    harness.socket(1).reply(harness.subscribeRequestFor(1, CURVE_B).id, { result: 22 });
+    expect(harness.events.at(-1)).toEqual({ type: 'subscribed', address: CURVE_B });
     await harness.stop();
   });
 
-  test('an account dropped while its resubscribe is pending is left out of the report', async () => {
+  test('an account dropped while its subscribe is pending is unsubscribed on reply and never reported', async () => {
     const harness = setup();
     await openWith(harness, CURVE_A, CURVE_B);
     harness.connection.unsubscribe(CURVE_B);
     harness.socket(0).reply(harness.subscribeRequestFor(0, CURVE_A).id, { result: 11 });
     harness.socket(0).reply(harness.subscribeRequestFor(0, CURVE_B).id, { result: 12 });
 
-    expect(harness.events).toEqual([{ type: 'resubscribed', addresses: [CURVE_A] }]);
+    expect(harness.events.filter((e) => e.type === 'subscribed')).toEqual([
+      { type: 'subscribed', address: CURVE_A },
+    ]);
     expect(harness.socket(0).requests().at(-1)).toMatchObject({
       method: 'accountUnsubscribe',
       params: [12],
@@ -515,7 +547,7 @@ describe('reconnecting', () => {
     harness.socket(0).reply(request.id, { result: 11 });
     harness.notify(0, 11, 7, { data: ['AQID', 'base64'] });
 
-    expect(harness.events).toEqual([]);
+    expect(harness.events).toEqual([{ type: 'resubscribed', addresses: [CURVE_A] }]);
     await harness.stop();
   });
 

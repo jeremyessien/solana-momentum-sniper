@@ -214,18 +214,42 @@ describe('tracking a launch', () => {
     await harness.stop();
   });
 
-  test('a confirmation reads nothing once a snapshot is in, or for an untracked curve', async () => {
-    const harness = setup();
-    await harness.tracker.track(launchOf(fixture('standard_untraded').mint));
+  test('a confirmation always reads, as backfill once a snapshot is in; an untracked curve reads nothing', async () => {
+    const untraded = fixture('standard_untraded');
+    const harness = setup({
+      accounts: () =>
+        new Map([[untraded.curveAddress, { slot: 20n, dataBase64: untraded.dataBase64 }]]),
+    });
+    await harness.tracker.track(launchOf(untraded.mint));
     notifyWith(harness, 'standard_untraded', 9n);
+    harness.tracker.handle({ type: 'subscribed', address: untraded.curveAddress });
+    harness.tracker.handle({ type: 'subscribed', address: 'Unknown1' });
+    await flush();
+
+    expect(harness.fetchCalls).toEqual([[untraded.curveAddress]]);
+    expect(harness.snapshots().map((s) => [s.slot, s.source])).toEqual([
+      [9n, 'notification'],
+      [20n, 'backfill'],
+    ]);
+    await harness.stop();
+  });
+
+  test('the sweep does not read a curve the server has not confirmed yet', async () => {
+    const harness = setup({
+      accounts: (addresses) => new Map(addresses.map((a) => [a, { slot: 1n, dataBase64: null }])),
+    });
+    await harness.tracker.track(launchOf(fixture('standard_untraded').mint));
+    for (let i = 0; i < 3; i += 1) await harness.sweep();
+    expect(harness.fetchCalls).toHaveLength(0);
+
     harness.tracker.handle({
       type: 'subscribed',
       address: fixture('standard_untraded').curveAddress,
     });
-    harness.tracker.handle({ type: 'subscribed', address: 'Unknown1' });
     await flush();
+    await harness.sweep();
 
-    expect(harness.fetchCalls).toHaveLength(0);
+    expect(harness.fetchCalls).toHaveLength(2);
     await harness.stop();
   });
 
@@ -374,24 +398,20 @@ describe('the 30-minute window', () => {
 });
 
 describe('after a reconnect', () => {
-  test('tracked curves are backfilled in batches of 100; untracked addresses are skipped', async () => {
+  test('confirmations that arrive while a read is in flight share the next call, at most 100 each', async () => {
     const addressDecoder = getAddressDecoder();
     const mints = Array.from({ length: 150 }, (_, i) =>
       addressDecoder.decode(new Uint8Array(32).fill(i + 1)),
     );
     const harness = setup();
-    for (const mint of mints) await harness.track(launchOf(mint));
-    harness.fetchCalls.length = 0;
+    for (const mint of mints) await harness.tracker.track(launchOf(mint));
 
-    harness.tracker.handle({
-      type: 'resubscribed',
-      addresses: [...harness.subscribed, 'Unknown1'],
-    });
-    await flush();
-    await flush();
+    for (const address of harness.subscribed)
+      harness.tracker.handle({ type: 'subscribed', address });
+    for (let i = 0; i < 5; i += 1) await flush();
 
-    expect(harness.fetchCalls.map((batch) => batch.length)).toEqual([100, 50]);
-    expect(harness.fetchCalls.flat()).not.toContain('Unknown1');
+    expect(harness.fetchCalls.map((batch) => batch.length)).toEqual([1, 100, 49]);
+    expect(new Set(harness.fetchCalls.flat()).size).toBe(150);
     await harness.stop();
   });
 
@@ -405,7 +425,7 @@ describe('after a reconnect', () => {
         ]),
     });
     await harness.track(launchOf(live.mint));
-    harness.tracker.handle({ type: 'resubscribed', addresses: [live.curveAddress] });
+    harness.tracker.handle({ type: 'subscribed', address: live.curveAddress });
     await flush();
 
     expect(harness.snapshots().map((s) => s.source)).toEqual(['initial_read', 'backfill']);
@@ -495,7 +515,7 @@ describe('shutdown and failure paths', () => {
     });
     await harness.track(launchOf(live.mint));
     notifyWith(harness, 'standard_traded', 20n);
-    harness.tracker.handle({ type: 'resubscribed', addresses: [live.curveAddress] });
+    harness.tracker.handle({ type: 'subscribed', address: live.curveAddress });
     await flush();
 
     expect(harness.snapshots().map((s) => [s.slot, s.source])).toEqual([
@@ -539,11 +559,12 @@ describe('shutdown and failure paths', () => {
     });
     await harness.track(launchOf(one.mint));
     await harness.track(launchOf(two.mint));
-    harness.tracker.handle({
-      type: 'resubscribed',
-      addresses: [one.curveAddress, two.curveAddress],
-    });
-    await flush();
+    harness.fetchCalls.length = 0;
+    harness.tracker.handle({ type: 'subscribed', address: one.curveAddress });
+    harness.tracker.handle({ type: 'subscribed', address: two.curveAddress });
+    for (let i = 0; i < 3; i += 1) await flush();
+
+    expect(harness.fetchCalls.flat()).toEqual([one.curveAddress, two.curveAddress]);
 
     expect(harness.tracker.stats().readFailures).toBe(1);
     expect(harness.snapshots().filter((s) => s.source === 'backfill')).toHaveLength(1);

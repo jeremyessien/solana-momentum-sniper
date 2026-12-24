@@ -87,6 +87,7 @@ type TrackedCurve = {
   snapshots: number;
   decodeFailures: number;
   initialReadsLeft: number;
+  confirmed: boolean;
 };
 
 export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => {
@@ -187,6 +188,34 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
     });
   };
 
+  // One read in flight at a time: confirmations that arrive meanwhile share the next call, which
+  // keeps a reconnect burst far below the provider's request rate limit.
+  const queuedReads = new Map<string, 'initial_read' | 'backfill'>();
+  let draining = false;
+  const drainReads = async (): Promise<void> => {
+    draining = true;
+    try {
+      while (queuedReads.size > 0) {
+        const batch = [...queuedReads];
+        queuedReads.clear();
+        for (const source of ['initial_read', 'backfill'] as const) {
+          const addresses = batch.filter(([, s]) => s === source).map(([address]) => address);
+          if (addresses.length > 0) await readAccounts(addresses, source);
+        }
+      }
+    } finally {
+      draining = false;
+    }
+  };
+  const queueRead = (curve: TrackedCurve): void => {
+    queuedReads.set(curve.curveAddress, curve.snapshots === 0 ? 'initial_read' : 'backfill');
+    if (!draining) {
+      drainReads().catch(() => {
+        readFailures += 1;
+      });
+    }
+  };
+
   const track = async (launch: LaunchDetected): Promise<void> => {
     if (trackedMints.has(launch.mint)) return;
     trackedMints.add(launch.mint);
@@ -209,6 +238,7 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
       snapshots: 0,
       decodeFailures: 0,
       initialReadsLeft: INITIAL_READ_ATTEMPTS,
+      confirmed: false,
     };
     byCurve.set(curveAddress, curve);
     const outcome = subscriptions.subscribe(curveAddress);
@@ -224,7 +254,7 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
     for (const curve of [...byCurve.values()]) {
       if (nowMs - curve.startedAtMs >= windowMs) {
         end(curve, 'window_elapsed');
-      } else if (curve.snapshots === 0 && curve.initialReadsLeft > 0) {
+      } else if (curve.confirmed && curve.snapshots === 0 && curve.initialReadsLeft > 0) {
         curve.initialReadsLeft -= 1;
         retries.push(curve.curveAddress);
       }
@@ -239,16 +269,14 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
         break;
       case 'subscribed': {
         const curve = byCurve.get(event.address);
-        if (curve === undefined || curve.snapshots > 0 || curve.initialReadsLeft === 0) break;
-        curve.initialReadsLeft -= 1;
-        readInBackground([event.address], 'initial_read');
+        if (curve === undefined) break;
+        curve.confirmed = true;
+        if (curve.snapshots === 0 && curve.initialReadsLeft > 0) curve.initialReadsLeft -= 1;
+        queueRead(curve);
         break;
       }
-      case 'resubscribed': {
-        const tracked = event.addresses.filter((address) => byCurve.has(address));
-        if (tracked.length > 0) readInBackground(tracked, 'backfill');
+      case 'resubscribed':
         break;
-      }
       case 'subscribe_failed': {
         const curve = byCurve.get(event.address);
         if (curve === undefined) break;

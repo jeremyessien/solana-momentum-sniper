@@ -96,7 +96,7 @@ const rawFrameByMint = new Map<string, string>();
 const emptyFirstRead = new Set<string>();
 const firstReadDone = new Set<string>();
 const resubscribes: { atMs: number; addresses: readonly string[] }[] = [];
-const completedReads: { atMs: number; addresses: readonly string[] }[] = [];
+const completedReads: { startedAtMs: number; addresses: readonly string[] }[] = [];
 let droppedAtMs: number | undefined;
 let liveSocket: RpcSocket | undefined;
 
@@ -109,6 +109,7 @@ const connectAndRemember: ConnectRpcSocket = (url) => {
 const fetchAccounts = async (
   addresses: readonly string[],
 ): Promise<Map<string, FetchedAccount>> => {
+  const startedAtMs = elapsedMs();
   const response = await rpc
     .getMultipleAccounts(addresses as Address[], { encoding: 'base64', commitment: 'confirmed' })
     .send({ abortSignal: AbortSignal.timeout(RPC_TIMEOUT_MS) });
@@ -122,7 +123,7 @@ const fetchAccounts = async (
     }
     result.set(curve, { slot: response.context.slot, dataBase64 });
   });
-  completedReads.push({ atMs: elapsedMs(), addresses: [...addresses] });
+  completedReads.push({ startedAtMs, addresses: [...addresses] });
   return result;
 };
 
@@ -264,7 +265,7 @@ const resumedAcrossDrop = new Set(
 );
 const backfilledAfterDrop = snapshots.filter((s, i) => s.source === 'backfill' && after(i)).length;
 const readAfterReconnect = new Set(
-  completedReads.filter((r) => r.atMs >= reconnectAtMs).flatMap((r) => r.addresses),
+  completedReads.filter((r) => r.startedAtMs >= reconnectAtMs).flatMap((r) => r.addresses),
 );
 const backfillReadMissing = trackedAcrossDrop.filter(
   (mint) => !readAfterReconnect.has(curveByMint.get(mint) ?? ''),
