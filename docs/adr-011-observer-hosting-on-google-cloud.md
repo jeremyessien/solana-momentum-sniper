@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted, 24 December 2026 (#57). Supersedes the parts of ADR-008 that name the host and tie the bot to Litestream. Everything else in ADR-008 still holds. ADR-008 and ADR-009 are left unedited as the record of the Hetzner deployment.
+Accepted, 24 December 2026 (#57), and not yet in use: Google asks Nigerian cards for a one-time $30 prepayment, so the observer runs on the Mac under launchd until that's paid (docs/run-on-mac.md). Supersedes the parts of ADR-008 that name the host and tie the bot to Litestream. Everything else in ADR-008 still holds. ADR-008 and ADR-009 are left unedited as the record of the Hetzner deployment.
 
 ## Context
 
@@ -39,4 +39,4 @@ Losing the disk loses the collected data but no money. There is no wallet on thi
 
 ## Alternatives considered
 
-Oracle Cloud's free Ampere VMs are larger, but Oracle reclaims free instances it judges idle, and a low-CPU observer looks idle. A paid Hetzner CX22 at about €4 a month is the fallback if Google's free tier stops fitting. Running on the laptop with sleep disabled was rejected: it depends on the lid, the battery and the operator's travel.
+Oracle Cloud's free Ampere VMs are larger, but Oracle reclaims free instances it judges idle, and a low-CPU observer looks idle. A paid Hetzner CX22 at about €4 a month is the fallback if Google's free tier stops fitting. The laptop works as a stopgap, kept awake with caffeinate and restarted by launchd, but not as the long-term host: it depends on the lid staying open, mains power and the machine staying home.

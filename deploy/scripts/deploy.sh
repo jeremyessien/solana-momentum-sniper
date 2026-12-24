@@ -1,19 +1,25 @@
 #!/usr/bin/env bash
 # Build a ref of the repo on the VM and (re)start the observer. Run as root:
-#   sudo bash /opt/moonscout/deploy/scripts/deploy.sh main
+#   sudo bash /opt/moonscout/deploy/scripts/deploy.sh dev
 set -euo pipefail
 
 # Everything runs inside main so bash has read the whole file before git checkout rewrites it.
 main() {
-  local ref="${1:-main}"
+  local ref="${1:-}"
   local env_file=/etc/moonscout/bot.env
+
+  # No default: a ref without this script would delete it and leave the bot stopped.
+  if [[ -z "${ref}" ]]; then
+    echo "usage: sudo bash $0 <ref>   (normally dev)" >&2
+    exit 1
+  fi
 
   if [[ $EUID -ne 0 ]]; then
     echo "run this as root (sudo bash $0 <ref>)" >&2
     exit 1
   fi
   for key in HELIUS_API_KEY TELEGRAM_BOT_TOKEN TELEGRAM_USER_ID_WHITELIST; do
-    if ! grep -Eq "^${key}=.+" "${env_file}"; then
+    if ! grep -Eq "^${key}=[[:space:]]*[\"']?[^[:space:]\"']" "${env_file}"; then
       echo "${key} is empty in ${env_file}; fill it in first" >&2
       exit 1
     fi
@@ -21,6 +27,10 @@ main() {
 
   cd /opt/moonscout
   git fetch --prune origin
+  git rev-parse --verify -q "origin/${ref}:deploy/scripts/deploy.sh" >/dev/null || {
+    echo "origin/${ref} has no deploy/scripts/deploy.sh; refusing to deploy it" >&2
+    exit 1
+  }
   git checkout --detach "origin/${ref}"
   echo "== building $(git rev-parse --short HEAD) (${ref})"
   # Stop first: a failed build should leave the bot visibly down, not running on a dist that is gone.

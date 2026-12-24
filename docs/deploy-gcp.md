@@ -2,7 +2,7 @@
 
 The observer runs on one always-free e2-micro VM. This is the whole setup, from a new Google account to a running bot. Budget about 30 minutes the first time. The decision behind it is in ADR-011.
 
-The commands below download from the `dev` branch, so they work once #57 is merged.
+The commands below download from the `dev` branch. Deploy only once the curve tracker, store and observer work (#53 and the PRs stacked on it) is in `dev`. Before that, `dev` still runs the v1 pipeline, and the startup message below won't appear.
 
 ## What it costs
 
@@ -51,7 +51,7 @@ Read it before running it. It:
 - caps the system log at 300 MB and adds 1 GB of swap
 - creates a `moonscout` user that can't log in, and clones the repo into `/opt/moonscout`
 
-Running it again is safe. Security updates don't cover Node, since it isn't installed through apt. To update Node, change `NODE_VERSION` in the script, run it again, then run the deploy command from step 5. Deploy recompiles the SQLite driver for the new Node and restarts the bot, which keeps running the old Node until then. Check it afterwards with `systemctl status moonscout`.
+Running it again is safe. Security updates don't cover Node, since it isn't installed through apt. To update Node, first stop the bot with `sudo systemctl stop moonscout`. Otherwise a crash restart or a reboot before the deploy would start the new Node against the SQLite driver built for the old one, and it would fail every 10 seconds. Then change `NODE_VERSION` in a copy of the script outside `/opt/moonscout` (editing the tracked copy can block the next checkout), run that copy, and run the deploy command from step 5. Deploy recompiles the SQLite driver for the new Node and starts the bot. Check it afterwards with `systemctl status moonscout`.
 
 ## 4. Secrets
 
@@ -73,7 +73,7 @@ The argument is the branch to run. `main` is the deploy branch once the observer
 - builds the code and installs the service
 - starts it
 
-It won't start if a secret is still empty. If the build fails, the bot stays stopped and you'll see why.
+It won't start if a secret is still empty. If the build fails, the bot stays stopped and the error shows why. It stays stopped until the next good deploy, except that a reboot makes systemd try it again, failing every 10 seconds on the missing build.
 
 You should get "🟢 moonscout starting" on Telegram within a few seconds of the build finishing.
 

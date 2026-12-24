@@ -139,7 +139,7 @@ CONF
   systemctl restart systemd-journald
 
   echo "== swap"
-  if ! swapon --show | grep -q /swapfile; then
+  if ! swapon --show=NAME --noheadings | grep -qx /swapfile; then
     [[ -f /swapfile ]] || fallocate -l 1G /swapfile
     chmod 600 /swapfile
     mkswap /swapfile >/dev/null
