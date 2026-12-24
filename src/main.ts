@@ -9,6 +9,7 @@ import { heliusEndpoints, redactApiKey } from './infrastructure/solana/heliusEnd
 import { openDatabase } from './infrastructure/store/openDatabase.js';
 import { acquireProcessLock, type ProcessLock } from './infrastructure/store/processLock.js';
 import {
+  checkBotWithRetries,
   createGrammyBotApi,
   createTelegramClient,
   type TelegramClient,
@@ -87,12 +88,24 @@ const main = async (): Promise<number> => {
     recipientChatId: recipient,
     logger,
   });
-  try {
-    logger.info({ bot: await telegram.getBotUsername() }, 'telegram bot verified');
-  } catch (err) {
-    logger.error({ err: redactApiKey(String(err)) }, 'telegram bot token check failed');
+  const checked = await checkBotWithRetries(telegram, {
+    sleep: createSystemClock().sleep,
+    signal: controller.signal,
+    onRetry: ({ attempt, message, delayMs }) =>
+      logger.warn(
+        { attempt, err: redactApiKey(message), retryInMs: delayMs },
+        'telegram bot check failed; retrying',
+      ),
+  });
+  if (checked.kind === 'err') {
+    if (checked.error.kind === 'aborted') return 0;
+    logger.error(
+      { reason: checked.error.kind, err: redactApiKey(checked.error.message) },
+      'telegram bot token check failed',
+    );
     return 1;
   }
+  logger.info({ bot: checked.value }, 'telegram bot verified');
   activeTelegram = telegram;
 
   if (config.NODE_ENV === 'test' && config.DATABASE_PATH !== ':memory:') {
