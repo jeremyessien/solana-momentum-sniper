@@ -21,6 +21,7 @@ import type { ReadAccounts } from '../infrastructure/solana/fetchAccounts.js';
 import { createCurveStore } from '../infrastructure/store/curveStore.js';
 import type { LaunchConstants } from '../shared/launchConstants.js';
 import { err, ok, type Result } from '../shared/result.js';
+import { formatDailySummary, msUntilNextUtcMidnight } from './dailySummary.js';
 import { evaluateWatchdog, initialWatchdogState, type WatchdogState } from './watchdog.js';
 
 export const MAX_SUBSCRIPTIONS = 900;
@@ -233,6 +234,36 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     }
   };
 
+  const runDailySummary = async (): Promise<void> => {
+    let from = clock.now();
+    let previous = { ...store.stats(), heliusBytes: subscriptions.bytesReceived() };
+    while (!statsStop.signal.aborted) {
+      try {
+        await clock.sleep(msUntilNextUtcMidnight(clock.now()), { signal: statsStop.signal });
+      } catch {
+        return;
+      }
+      const to = clock.now();
+      store.flush();
+      const current = { ...store.stats(), heliusBytes: subscriptions.bytesReceived() };
+      deps.notify(
+        formatDailySummary({
+          from,
+          to,
+          counts: store.countPeriod(from, to),
+          snapshots: {
+            written: current.snapshotsWritten - previous.snapshotsWritten,
+            dropped: current.snapshotsDropped - previous.snapshotsDropped,
+            refused: current.snapshotsRefused - previous.snapshotsRefused,
+          },
+          heliusBytes: current.heliusBytes - previous.heliusBytes,
+        }),
+      );
+      from = to;
+      previous = current;
+    }
+  };
+
   const stopPumpPortal = new AbortController();
   const stopTracker = new AbortController();
   const stopSubscriptions = new AbortController();
@@ -244,6 +275,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     pumpPortal: pumpPortal.start(stopPumpPortal.signal),
     stats: runStats(),
     watchdog: runWatchdog(),
+    summary: runDailySummary(),
   };
   logger.info('observer running');
 
@@ -275,6 +307,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
   statsStop.abort();
   await settle(running.stats);
   await settle(running.watchdog);
+  await settle(running.summary);
   stopStore.abort();
   await settle(running.store);
   logStats();

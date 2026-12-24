@@ -47,6 +47,7 @@ const createFrameFor = (c: CurveFixture): string =>
   JSON.stringify({ ...createTemplate, mint: c.mint, bondingCurveKey: c.curveAddress });
 
 const T0 = Date.UTC(2026, 11, 24);
+const DAY_MS = 24 * 60 * 60_000;
 
 const opened: Database.Database[] = [];
 afterEach(() => {
@@ -396,6 +397,55 @@ describe('feed gaps', () => {
       '🚨 Helius connection down for 2 min',
       '✅ Helius connection is back',
     ]);
+  });
+
+  test('at midnight UTC the day is summarised through notify', async () => {
+    const h = setup();
+    await settle();
+    h.frame(createFrameFor(standard));
+    await settle();
+    h.notify(standard, 101);
+    await settle();
+    await h.release(1_000);
+    h.advance(DAY_MS);
+    await h.release(DAY_MS);
+    await h.stop();
+
+    expect(h.notified).toHaveLength(1);
+    expect(h.notified[0]).toContain('📊 Daily summary, 2026-12-24T00:00 to 2026-12-25T00:00 UTC');
+    expect(h.notified[0]).toContain('Launches: 1 (standard 1)');
+    expect(h.notified[0]).toContain('Snapshots: 2 written, 0 dropped, 0 refused');
+  });
+
+  test('a launch whose first snapshot is still buffered at midnight is counted with its class', async () => {
+    const h = setup();
+    await settle();
+    h.advance(DAY_MS - 500);
+    h.frame(createFrameFor(standard));
+    await settle();
+    h.advance(500);
+    await h.release(DAY_MS);
+    await h.stop();
+
+    expect(h.notified[0]).toContain('Launches: 1 (standard 1)');
+  });
+
+  test('the next summary covers only the next day', async () => {
+    const h = setup();
+    await settle();
+    h.frame(createFrameFor(standard));
+    await settle();
+    await h.release(1_000);
+    h.advance(DAY_MS);
+    await h.release(DAY_MS);
+    h.advance(DAY_MS);
+    await h.release(DAY_MS);
+    await h.stop();
+
+    expect(h.notified).toHaveLength(2);
+    expect(h.notified[1]).toContain('2026-12-25T00:00 to 2026-12-26T00:00 UTC');
+    expect(h.notified[1]).toContain('Launches: 0\n');
+    expect(h.notified[1]).toContain('Snapshots: 0 written');
   });
 
   test('a feed still down at shutdown leaves its gap open', async () => {
