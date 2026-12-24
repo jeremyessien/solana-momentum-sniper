@@ -22,6 +22,7 @@ import {
   type ObserverOutcome,
   PUMPPORTAL_SUBSCRIPTIONS,
   runObserver,
+  WATCHDOG_INTERVAL_MS,
 } from './runObserver.js';
 
 const FIXTURES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../tests/fixtures');
@@ -56,6 +57,7 @@ type RpcRequest = { id: number; method: string; params: unknown[] };
 
 const setup = (options: { globalData?: string; failGlobalReads?: number } = {}) => {
   const order: string[] = [];
+  const notified: string[] = [];
   const logLines: string[] = [];
   const logger = createLogger(
     { level: 'info', isDevelopment: false },
@@ -182,6 +184,7 @@ const setup = (options: { globalData?: string; failGlobalReads?: number } = {}) 
     rpcWsUrl: 'wss://example.invalid/',
     fetchAccounts,
     createInternalId: () => `launch-${++ids}`,
+    notify: (text) => notified.push(text),
     signal: controller.signal,
     connectRpc,
     connectPumpPortal,
@@ -194,6 +197,7 @@ const setup = (options: { globalData?: string; failGlobalReads?: number } = {}) 
     db,
     logLines,
     order,
+    notified,
     rpcSockets,
     pumpPortalSockets,
     release,
@@ -371,6 +375,27 @@ describe('feed gaps', () => {
       { feed: 'pumpportal', dropped_at_ms: BigInt(T0 + 3_000), restored_at_ms: BigInt(T0 + 4_000) },
     ]);
     expect(h.pumpPortalSockets[1]?.sent).toEqual(PUMPPORTAL_SUBSCRIPTIONS);
+  });
+
+  test('a feed down for 2 minutes raises an alarm through notify, and the all-clear follows', async () => {
+    const h = setup();
+    await settle();
+    h.rpcSockets[0]?.close();
+    await settle();
+    h.advance(2 * 60_000);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    expect(h.notified).toEqual(['🚨 Helius connection down for 2 min']);
+
+    await h.release(1_000);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    h.advance(2 * 60_000);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    await h.stop();
+
+    expect(h.notified).toEqual([
+      '🚨 Helius connection down for 2 min',
+      '✅ Helius connection is back',
+    ]);
   });
 
   test('a feed still down at shutdown leaves its gap open', async () => {

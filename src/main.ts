@@ -122,6 +122,7 @@ const main = async (): Promise<number> => {
         rpcWsUrl: endpoints.ws,
         fetchAccounts: createFetchAccounts(endpoints.http),
         createInternalId: randomUUID,
+        notify: (text) => void sendWithin(escapeHtml(text), TELEGRAM_SEND_TIMEOUT_MS),
         signal: controller.signal,
       });
       if (outcome.kind === 'refused_to_start') {

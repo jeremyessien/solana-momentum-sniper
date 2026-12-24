@@ -1,0 +1,338 @@
+import { describe, expect, test } from 'vitest';
+import {
+  BUDGET_WINDOW_MS,
+  DATA_ERROR_REPEAT_MS,
+  evaluateWatchdog,
+  FEED_DOWN_MS,
+  initialWatchdogState,
+  NO_LAUNCHES_MS,
+  NO_NOTIFICATIONS_MS,
+  type Observation,
+  projectedFreeTierShare,
+  type WatchdogState,
+} from './watchdog.js';
+
+const healthy = (nowMs: number, overrides: Partial<Observation> = {}): Observation => ({
+  nowMs,
+  startedAtMs: 0,
+  lastLaunchAtMs: nowMs,
+  lastNotificationAtMs: nowMs,
+  tracking: 10,
+  heliusDownSinceMs: undefined,
+  pumpPortalDownSinceMs: undefined,
+  heliusBytes: 0,
+  dataErrors: 0,
+  ...overrides,
+});
+
+const run = (observations: readonly Observation[]) => {
+  let state: WatchdogState = initialWatchdogState;
+  const messages: string[][] = [];
+  for (const o of observations) {
+    const result = evaluateWatchdog(state, o);
+    state = result.state;
+    messages.push([...result.messages]);
+  }
+  return messages;
+};
+
+const MIN = 60_000;
+
+describe('no launches', () => {
+  test('fires once after 10 quiet minutes, stays quiet while it lasts, clears on the next launch', () => {
+    const messages = run([
+      healthy(1 * MIN),
+      healthy(NO_LAUNCHES_MS + 1 * MIN - 1, { lastLaunchAtMs: 1 * MIN }),
+      healthy(NO_LAUNCHES_MS + 1 * MIN, { lastLaunchAtMs: 1 * MIN }),
+      healthy(NO_LAUNCHES_MS + 5 * MIN, { lastLaunchAtMs: 1 * MIN }),
+      healthy(NO_LAUNCHES_MS + 6 * MIN),
+    ]);
+
+    expect(messages).toEqual([
+      [],
+      [],
+      ['🚨 no launches from PumpPortal for 10 min'],
+      [],
+      ['✅ launches are coming in again'],
+    ]);
+  });
+
+  test('counts from start-up when nothing has launched yet', () => {
+    expect(run([healthy(NO_LAUNCHES_MS, { lastLaunchAtMs: undefined })])).toEqual([
+      ['🚨 no launches from PumpPortal for 10 min'],
+    ]);
+  });
+
+  test('stays silent while PumpPortal itself is down, since that alarm covers it', () => {
+    const [messages] = run([
+      healthy(NO_LAUNCHES_MS, { lastLaunchAtMs: 0, pumpPortalDownSinceMs: NO_LAUNCHES_MS - 1 }),
+    ]);
+
+    expect(messages).toEqual([]);
+  });
+});
+
+describe('no notifications', () => {
+  test('fires after 3 quiet minutes while curves are tracked, and clears on the next update', () => {
+    const messages = run([
+      healthy(NO_NOTIFICATIONS_MS - 1, { lastNotificationAtMs: 0 }),
+      healthy(NO_NOTIFICATIONS_MS, { lastNotificationAtMs: 0, tracking: 42 }),
+      healthy(NO_NOTIFICATIONS_MS + MIN),
+    ]);
+
+    expect(messages).toEqual([
+      [],
+      ['🚨 tracking 42 curves but no Helius update for 3 min'],
+      ['✅ Helius curve updates are coming in again'],
+    ]);
+  });
+
+  test('says nothing when no curves are tracked', () => {
+    expect(
+      run([healthy(NO_NOTIFICATIONS_MS * 5, { lastNotificationAtMs: 0, tracking: 0 })]),
+    ).toEqual([[]]);
+  });
+});
+
+describe('feeds down', () => {
+  test.each([
+    ['heliusDownSinceMs', 'Helius'],
+    ['pumpPortalDownSinceMs', 'PumpPortal'],
+  ] as const)('%s: fires after 2 minutes down and clears after 2 minutes back', (field, label) => {
+    const down = (nowMs: number) => healthy(nowMs, { [field]: 0 });
+    const messages = run([
+      down(FEED_DOWN_MS - 1),
+      down(FEED_DOWN_MS),
+      healthy(FEED_DOWN_MS + MIN),
+      down(FEED_DOWN_MS + MIN + 1),
+      healthy(FEED_DOWN_MS + 2 * MIN),
+      healthy(FEED_DOWN_MS + 2 * MIN + FEED_DOWN_MS - 1),
+      healthy(FEED_DOWN_MS + 2 * MIN + FEED_DOWN_MS),
+    ]);
+
+    expect(messages).toEqual([
+      [],
+      [`🚨 ${label} connection down for 2 min`],
+      [],
+      [],
+      [],
+      [],
+      [`✅ ${label} connection is back`],
+    ]);
+  });
+});
+
+describe('credit budget', () => {
+  const bytesPerMsAt = (share: number): number => share / projectedFreeTierShare(1);
+
+  test('the projection matches the design note: 0.389 MB/min is about 34% of the free tier', () => {
+    expect(projectedFreeTierShare(389_000 / MIN)).toBeCloseTo(0.336, 3);
+  });
+
+  test('waits for a full hour of traffic before judging', () => {
+    const rate = bytesPerMsAt(0.9);
+    const messages = run([
+      healthy(0, { heliusBytes: 0 }),
+      healthy(BUDGET_WINDOW_MS - 1, { heliusBytes: rate * (BUDGET_WINDOW_MS - 1) }),
+    ]);
+
+    expect(messages).toEqual([[], []]);
+  });
+
+  test('fires above 70% over the last hour and clears after an hour back under', () => {
+    const high = bytesPerMsAt(0.75);
+    const low = bytesPerMsAt(0.5);
+    const atHour = (hours: number, bytes: number) =>
+      healthy(hours * BUDGET_WINDOW_MS, { heliusBytes: bytes });
+    const h1 = high * BUDGET_WINDOW_MS;
+    const messages = run([
+      atHour(0, 0),
+      atHour(1, h1),
+      atHour(2, h1 + low * BUDGET_WINDOW_MS),
+      atHour(2.5, h1 + low * 1.5 * BUDGET_WINDOW_MS),
+      atHour(3, h1 + low * 2 * BUDGET_WINDOW_MS),
+    ]);
+
+    expect(messages).toEqual([
+      [],
+      ['🚨 Helius traffic projects to 75% of the free credits this month'],
+      [],
+      [],
+      ['✅ Helius traffic is back under 70% of the free credits'],
+    ]);
+  });
+
+  test('judges only the last hour, so a quiet start does not hide a busy hour', () => {
+    const low = bytesPerMsAt(0.5);
+    const high = bytesPerMsAt(0.9);
+    const l1 = low * BUDGET_WINDOW_MS;
+    const messages = run([
+      healthy(0, { heliusBytes: 0 }),
+      healthy(BUDGET_WINDOW_MS, { heliusBytes: l1 }),
+      healthy(2 * BUDGET_WINDOW_MS, { heliusBytes: l1 + high * BUDGET_WINDOW_MS }),
+    ]);
+
+    expect(messages[2]).toEqual([
+      '🚨 Helius traffic projects to 90% of the free credits this month',
+    ]);
+  });
+
+  test('stays quiet at 70% or below', () => {
+    const rate = bytesPerMsAt(0.7);
+    expect(
+      run([
+        healthy(0, { heliusBytes: 0 }),
+        healthy(BUDGET_WINDOW_MS, { heliusBytes: rate * BUDGET_WINDOW_MS }),
+      ]),
+    ).toEqual([[], []]);
+  });
+});
+
+describe('data errors', () => {
+  test('reports new errors at most once an hour, with the count since the last report', () => {
+    const messages = run([
+      healthy(MIN, { dataErrors: 2 }),
+      healthy(2 * MIN, { dataErrors: 5 }),
+      healthy(MIN + DATA_ERROR_REPEAT_MS, { dataErrors: 6 }),
+      healthy(2 * MIN + DATA_ERROR_REPEAT_MS, { dataErrors: 6 }),
+    ]);
+
+    expect(messages).toEqual([
+      ['🚨 2 new decode failures or invariant violations (check the logs)'],
+      [],
+      ['🚨 4 new decode failures or invariant violations (check the logs)'],
+      [],
+    ]);
+  });
+});
+
+describe('when a check cannot be judged', () => {
+  test('a PumpPortal outage neither clears the launch alarm nor counts as silence afterwards', () => {
+    const quiet = { lastLaunchAtMs: 0 };
+    const messages = run([
+      healthy(NO_LAUNCHES_MS + MIN, quiet),
+      healthy(NO_LAUNCHES_MS + 2 * MIN, {
+        ...quiet,
+        pumpPortalDownSinceMs: NO_LAUNCHES_MS + 2 * MIN,
+      }),
+      healthy(NO_LAUNCHES_MS + 30 * MIN, {
+        ...quiet,
+        pumpPortalDownSinceMs: NO_LAUNCHES_MS + 2 * MIN,
+      }),
+      healthy(NO_LAUNCHES_MS + 31 * MIN, quiet),
+      healthy(NO_LAUNCHES_MS + 32 * MIN, { lastLaunchAtMs: NO_LAUNCHES_MS + 32 * MIN }),
+    ]);
+
+    expect(
+      messages.map((m) => m.filter((text) => !text.includes('PumpPortal connection'))),
+    ).toEqual([
+      ['🚨 no launches from PumpPortal for 11 min'],
+      [],
+      [],
+      [],
+      ['✅ launches are coming in again'],
+    ]);
+  });
+
+  test('after a long outage the quiet time starts again when the feed comes back', () => {
+    const quiet = { lastLaunchAtMs: 0 };
+    const back = 40 * MIN;
+    const messages = run([
+      healthy(MIN, { ...quiet, pumpPortalDownSinceMs: MIN }),
+      healthy(back - MIN, { ...quiet, pumpPortalDownSinceMs: MIN }),
+      healthy(back, quiet),
+      healthy(back + NO_LAUNCHES_MS - 1, quiet),
+      healthy(back + NO_LAUNCHES_MS, quiet),
+    ]);
+
+    const launchAlarms = messages.map((m) => m.filter((text) => text.includes('launches')));
+
+    expect(launchAlarms.slice(2)).toEqual([[], [], ['🚨 no launches from PumpPortal for 10 min']]);
+  });
+
+  test('a stretch with nothing tracked does not count as Helius silence', () => {
+    const messages = run([
+      healthy(35 * MIN, { lastNotificationAtMs: undefined, tracking: 0 }),
+      healthy(35 * MIN + 30_000, { lastNotificationAtMs: undefined, tracking: 1 }),
+      healthy(35 * MIN + 30_000 + NO_NOTIFICATIONS_MS, {
+        lastNotificationAtMs: undefined,
+        tracking: 1,
+      }),
+    ]);
+
+    expect(messages).toEqual([[], [], ['🚨 tracking 1 curves but no Helius update for 3 min']]);
+  });
+
+  test('a Helius drop does not clear the update alarm', () => {
+    const quiet = { lastNotificationAtMs: 0 };
+    const messages = run([
+      healthy(NO_NOTIFICATIONS_MS, quiet),
+      healthy(NO_NOTIFICATIONS_MS + 30_000, { ...quiet, heliusDownSinceMs: NO_NOTIFICATIONS_MS }),
+      healthy(NO_NOTIFICATIONS_MS + MIN, quiet),
+      healthy(NO_NOTIFICATIONS_MS + 2 * MIN, {
+        lastNotificationAtMs: NO_NOTIFICATIONS_MS + 2 * MIN,
+      }),
+    ]);
+
+    expect(messages.slice(1)).toEqual([[], [], ['✅ Helius curve updates are coming in again']]);
+  });
+
+  test('a Helius outage raises only the connection alarm, and the update wait restarts after it', () => {
+    const quiet = { lastNotificationAtMs: 0 };
+    const back = 10 * MIN;
+    const messages = run([
+      healthy(5 * MIN, { ...quiet, heliusDownSinceMs: 0 }),
+      healthy(back, quiet),
+      healthy(back + NO_NOTIFICATIONS_MS - 1, quiet),
+    ]);
+
+    expect(messages.flat().filter((text) => text.includes('update'))).toEqual([]);
+  });
+
+  test('a feed that drops again before the all-clear restarts the wait', () => {
+    const messages = run([
+      healthy(2.5 * MIN, { heliusDownSinceMs: 0 }),
+      healthy(3 * MIN),
+      healthy(4 * MIN, { heliusDownSinceMs: 4 * MIN }),
+      healthy(5 * MIN, { heliusDownSinceMs: 4 * MIN }),
+      healthy(5.5 * MIN),
+      healthy(5.5 * MIN + FEED_DOWN_MS - 1),
+      healthy(5.5 * MIN + FEED_DOWN_MS),
+    ]);
+
+    expect(messages.map((m) => m.filter((text) => text.includes('Helius connection')))).toEqual([
+      ['🚨 Helius connection down for 3 min'],
+      [],
+      [],
+      [],
+      [],
+      [],
+      ['✅ Helius connection is back'],
+    ]);
+  });
+});
+
+describe('credit budget with real timer drift', () => {
+  test('fires when ticks land a little later than 30 seconds apart', () => {
+    const bytesPerMs = 0.9 / projectedFreeTierShare(1);
+    const observations: Observation[] = [];
+    for (let t = 0; t <= 2 * BUDGET_WINDOW_MS; t += 30_002.7) {
+      observations.push(healthy(t, { heliusBytes: bytesPerMs * t }));
+    }
+
+    const fired = run(observations)
+      .flat()
+      .filter((text) => text.includes('free credits'));
+
+    expect(fired).toEqual(['🚨 Helius traffic projects to 90% of the free credits this month']);
+  });
+
+  test('keeps about an hour of samples, not the whole run', () => {
+    let state: WatchdogState = initialWatchdogState;
+    for (let t = 0; t <= 5 * BUDGET_WINDOW_MS; t += 30_002.7) {
+      state = evaluateWatchdog(state, healthy(t)).state;
+    }
+
+    expect(state.byteSamples.length).toBeLessThanOrEqual(BUDGET_WINDOW_MS / 30_000 + 2);
+  });
+});

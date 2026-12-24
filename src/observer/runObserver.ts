@@ -21,9 +21,11 @@ import type { ReadAccounts } from '../infrastructure/solana/fetchAccounts.js';
 import { createCurveStore } from '../infrastructure/store/curveStore.js';
 import type { LaunchConstants } from '../shared/launchConstants.js';
 import { err, ok, type Result } from '../shared/result.js';
+import { evaluateWatchdog, initialWatchdogState, type WatchdogState } from './watchdog.js';
 
 export const MAX_SUBSCRIPTIONS = 900;
 export const STATS_INTERVAL_MS = 10 * 60_000;
+export const WATCHDOG_INTERVAL_MS = 30_000;
 export const GLOBAL_READ_ATTEMPTS = 3;
 export const GLOBAL_RETRY_DELAY_MS = 2_000;
 export const PUMPPORTAL_SUBSCRIPTIONS = [
@@ -38,6 +40,7 @@ export type ObserverDeps = {
   readonly rpcWsUrl: string;
   readonly fetchAccounts: ReadAccounts;
   readonly createInternalId: () => string;
+  readonly notify: (text: string) => void;
   readonly signal: AbortSignal;
   readonly connectRpc?: ConnectRpcSocket;
   readonly connectPumpPortal?: ConnectPumpPortal;
@@ -96,6 +99,11 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
 
   const store = createCurveStore({ db, clock, logger });
   store.startSession();
+  const startedAtMs = clock.monotonicMs();
+  let lastLaunchAtMs: number | undefined;
+  let lastNotificationAtMs: number | undefined;
+  let heliusDownSinceMs: number | undefined;
+  let pumpPortalDownSinceMs: number | undefined;
 
   const flaggedMints = new Set<string>();
   let invariantViolations = 0;
@@ -119,8 +127,14 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     url: deps.rpcWsUrl,
     maxSubscriptions: MAX_SUBSCRIPTIONS,
     onEvent: (event) => tracker.handle(event),
-    onDropped: (at) => store.recordFeedDropped('helius', at),
-    onRestored: (at) => store.recordFeedRestored('helius', at),
+    onDropped: (at) => {
+      heliusDownSinceMs = clock.monotonicMs();
+      store.recordFeedDropped('helius', at);
+    },
+    onRestored: (at) => {
+      heliusDownSinceMs = undefined;
+      store.recordFeedRestored('helius', at);
+    },
     ...(deps.connectRpc === undefined ? {} : { connect: deps.connectRpc }),
   });
 
@@ -130,6 +144,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     fetchAccounts: deps.fetchAccounts,
     emit: (event) => {
       if (event.type === 'snapshot') {
+        if (event.snapshot.source === 'notification') lastNotificationAtMs = clock.monotonicMs();
         checkSnapshot(event);
         store.recordSnapshot(event.snapshot);
       } else {
@@ -150,13 +165,20 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
       });
       if (routed.kind === 'migration') store.recordMigration(routed.migration);
       if (routed.kind !== 'launch') return;
+      lastLaunchAtMs = clock.monotonicMs();
       store.recordLaunch(routed.launch);
       tracker.track(routed.launch).catch((error: unknown) => {
         logger.error({ mint: routed.launch.mint, err: describeError(error) }, 'tracking failed');
       });
     },
-    onDropped: (at) => store.recordFeedDropped('pumpportal', at),
-    onRestored: (at) => store.recordFeedRestored('pumpportal', at),
+    onDropped: (at) => {
+      pumpPortalDownSinceMs = clock.monotonicMs();
+      store.recordFeedDropped('pumpportal', at);
+    },
+    onRestored: (at) => {
+      pumpPortalDownSinceMs = undefined;
+      store.recordFeedRestored('pumpportal', at);
+    },
     ...(deps.connectPumpPortal === undefined ? {} : { connect: deps.connectPumpPortal }),
     ...(deps.pumpPortalUrl === undefined ? {} : { url: deps.pumpPortalUrl }),
   });
@@ -184,6 +206,33 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     }
   };
 
+  let watchdog: WatchdogState = initialWatchdogState;
+  const runWatchdog = async (): Promise<void> => {
+    while (!statsStop.signal.aborted) {
+      try {
+        await clock.sleep(WATCHDOG_INTERVAL_MS, { signal: statsStop.signal });
+      } catch {
+        return;
+      }
+      const result = evaluateWatchdog(watchdog, {
+        nowMs: clock.monotonicMs(),
+        startedAtMs,
+        lastLaunchAtMs,
+        lastNotificationAtMs,
+        tracking: tracker.stats().tracking,
+        heliusDownSinceMs,
+        pumpPortalDownSinceMs,
+        heliusBytes: subscriptions.bytesReceived(),
+        dataErrors: tracker.stats().decodeFailures + invariantViolations,
+      });
+      watchdog = result.state;
+      for (const message of result.messages) {
+        logger.warn({ alarm: message }, 'watchdog');
+        deps.notify(message);
+      }
+    }
+  };
+
   const stopPumpPortal = new AbortController();
   const stopTracker = new AbortController();
   const stopSubscriptions = new AbortController();
@@ -194,6 +243,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     tracker: tracker.start(stopTracker.signal),
     pumpPortal: pumpPortal.start(stopPumpPortal.signal),
     stats: runStats(),
+    watchdog: runWatchdog(),
   };
   logger.info('observer running');
 
@@ -224,6 +274,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
   await settle(running.subscriptions);
   statsStop.abort();
   await settle(running.stats);
+  await settle(running.watchdog);
   stopStore.abort();
   await settle(running.store);
   logStats();
