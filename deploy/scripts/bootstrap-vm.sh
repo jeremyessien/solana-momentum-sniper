@@ -5,6 +5,8 @@ set -euo pipefail
 NODE_VERSION=24.15.0
 PNPM_VERSION=10.33.0
 REPO_URL=https://github.com/jeremyessien/solana-momentum-sniper.git
+# The branch first cloned; deploy.sh checks out whichever branch it is given.
+REPO_BRANCH=dev
 
 main() {
   if [[ $EUID -ne 0 ]]; then
@@ -92,9 +94,12 @@ CONF
   id moonscout >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin moonscout
   install -d -o moonscout -g moonscout -m 0750 /var/lib/moonscout
   install -d -o root -g moonscout -m 0750 /etc/moonscout
-  if [[ ! -f /etc/moonscout/bot.env ]]; then
-    install -o root -g moonscout -m 0640 /dev/null /etc/moonscout/bot.env
-    cat > /etc/moonscout/bot.env <<'CONF'
+  # Written in full beside the real file and renamed into place, so an interrupted run never
+  # leaves a half-written template. An empty file can only be such a leftover.
+  if [[ ! -s /etc/moonscout/bot.env ]]; then
+    local template
+    template="$(mktemp /etc/moonscout/.bot.env.XXXXXX)"
+    cat > "${template}" <<'CONF'
 NODE_ENV=production
 LOG_LEVEL=info
 DATABASE_PATH=/var/lib/moonscout/moonscout.db
@@ -102,15 +107,30 @@ HELIUS_API_KEY=
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_USER_ID_WHITELIST=
 CONF
+    chown root:moonscout "${template}"
+    chmod 0640 "${template}"
+    mv "${template}" /etc/moonscout/bot.env
   fi
   if [[ ! -d /opt/moonscout/.git ]]; then
-    git clone "${REPO_URL}" /opt/moonscout
+    git clone --branch "${REPO_BRANCH}" "${REPO_URL}" /opt/moonscout
   fi
 
   echo "== no core dumps"
   mkdir -p /etc/systemd/coredump.conf.d
   printf '[Coredump]\nStorage=none\nProcessSizeMax=0\n' > /etc/systemd/coredump.conf.d/disable.conf
   printf 'kernel.core_pattern=|/bin/false\nfs.suid_dumpable=0\n' > /etc/sysctl.d/90-moonscout.conf
+
+  echo "== kernel network hardening (ADR-008)"
+  cat > /etc/sysctl.d/99-moonscout-hardening.conf <<'CONF'
+net.ipv4.tcp_syncookies = 1
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+net.ipv4.conf.all.log_martians = 1
+CONF
   sysctl --system >/dev/null
 
   echo "== journal size"
@@ -124,11 +144,12 @@ CONF
     chmod 600 /swapfile
     mkswap /swapfile >/dev/null
     swapon /swapfile
-    grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
   fi
+  grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
 
   echo
-  echo "Node in /usr/local is not touched by apt; to update it, change NODE_VERSION here and run this again."
+  echo "Node in /usr/local is not touched by apt. To update it, change NODE_VERSION here, run this"
+  echo "again, then run deploy.sh: it recompiles the SQLite driver for the new Node and restarts the bot."
   echo "done. next: put the three secrets into /etc/moonscout/bot.env (sudo nano /etc/moonscout/bot.env),"
   echo "then run: sudo bash /opt/moonscout/deploy/scripts/deploy.sh <branch>"
 }

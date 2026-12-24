@@ -51,7 +51,7 @@ Read it before running it. It:
 - caps the system log at 300 MB and adds 1 GB of swap
 - creates a `moonscout` user that can't log in, and clones the repo into `/opt/moonscout`
 
-Running it again is safe. Security updates don't cover Node, since it isn't installed through apt. To update Node, change `NODE_VERSION` in the script and run it again.
+Running it again is safe. Security updates don't cover Node, since it isn't installed through apt. To update Node, change `NODE_VERSION` in the script, run it again, then run the deploy command from step 5. Deploy recompiles the SQLite driver for the new Node and restarts the bot, which keeps running the old Node until then. Check it afterwards with `systemctl status moonscout`.
 
 ## 4. Secrets
 

@@ -26,7 +26,15 @@ main() {
   # Stop first: a failed build should leave the bot visibly down, not running on a dist that is gone.
   systemctl stop moonscout 2>/dev/null || true
   # Compile better-sqlite3 from the source the lockfile verified instead of downloading an unchecked binary.
-  npm_config_build_from_source=true npm_config_nodedir=/usr/local pnpm install --frozen-lockfile
+  export npm_config_build_from_source=true npm_config_nodedir=/usr/local
+  pnpm install --frozen-lockfile
+  # pnpm can't be relied on to rebuild native modules when Node changes, so keep a note of the Node
+  # they were built for, outside node_modules where pnpm can't prune it.
+  local built_for=/opt/moonscout/.native-node-version
+  if [[ -f "${built_for}" && "$(cat "${built_for}")" != "$(node --version)" ]]; then
+    pnpm rebuild better-sqlite3
+  fi
+  node --version > "${built_for}"
   # A downloaded prebuilt ships only the .node file; a local compile leaves its object files.
   if [[ ! -d node_modules/better-sqlite3/build/Release/obj.target ]]; then
     echo "better-sqlite3 was not compiled here; refusing to run a downloaded binary" >&2
