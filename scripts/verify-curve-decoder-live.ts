@@ -1,20 +1,14 @@
-import {
-  type Address,
-  address,
-  createSolanaRpc,
-  getAddressEncoder,
-  getProgramDerivedAddress,
-  type Signature,
-} from '@solana/kit';
+import { type Address, address, createSolanaRpc, type Signature } from '@solana/kit';
+import { curveAddressOf } from '../src/curveTracker/curveAddress.js';
 import { decodeBondingCurve } from '../src/curveTracker/decodeBondingCurve.js';
 import { loadConfig } from '../src/infrastructure/config/configLoader.js';
+import { heliusEndpoints } from '../src/infrastructure/solana/heliusEndpoints.js';
 import {
   classifyBondingCurve,
   DEFAULT_ADDRESS,
   WRAPPED_SOL_MINT,
 } from '../src/shared/bondingCurveState.js';
 
-const PUMP_PROGRAM = address('6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P');
 const SAMPLE_SIZE = 12;
 const TIMEOUT_MS = 900_000;
 const VISIBILITY_POLL_MS = 3_000;
@@ -48,20 +42,9 @@ if (configResult.kind === 'err') {
   console.error('config load failed:', configResult.error.issues);
   process.exit(1);
 }
-const rpc = createSolanaRpc(
-  `https://mainnet.helius-rpc.com/?api-key=${configResult.value.HELIUS_API_KEY}`,
-);
-const addressEncoder = getAddressEncoder();
+const rpc = createSolanaRpc(heliusEndpoints(configResult.value.HELIUS_API_KEY).http);
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-
-const curveAddressOf = async (mint: string): Promise<Address> => {
-  const [pda] = await getProgramDerivedAddress({
-    programAddress: PUMP_PROGRAM,
-    seeds: [new TextEncoder().encode('bonding-curve'), addressEncoder.encode(address(mint))],
-  });
-  return pda;
-};
 
 const readAccount = async (curve: Address) => {
   let info = await rpc
@@ -158,7 +141,7 @@ const curveBalanceEffectOf = async (
 };
 
 const verifyLaunch = async (frame: CreateFrame, mint: string): Promise<Verdict> => {
-  const curve = await curveAddressOf(mint);
+  const curve = address(await curveAddressOf(mint));
   const info = await readAccount(curve);
   if (info.value === null) {
     return {

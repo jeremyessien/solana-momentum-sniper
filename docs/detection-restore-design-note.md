@@ -65,7 +65,7 @@ If the operator prefers Shape 2 regardless (a firm free-only constraint), the pl
 
 ## Ground-truth verification (required before Shape 2)
 
-ADR-006's own scripts are the instrument: `scripts/investigate-rugcheck-trade-correlation.ts` measures how long after a fresh mint RugCheck becomes queryable. Before committing to a detection-triggered retry, re-run it against PumpPortal-detected mints to size the retry cost, and check RugCheck's current rate limits against Pump.fun's ~26k-launches/day rate. If the retry volume exceeds RugCheck's free limits, Shape 2 is not free either.
+ADR-006's own scripts were the instrument: `scripts/investigate-rugcheck-trade-correlation.ts` measured how long after a fresh mint RugCheck becomes queryable. It was deleted with the v1 pipeline in #73 and is still in git history. Before committing to a detection-triggered retry, restore or rewrite it and run it against PumpPortal-detected mints to size the retry cost, and check RugCheck's current rate limits against Pump.fun's ~26k-launches/day rate. If the retry volume exceeds RugCheck's free limits, Shape 2 is not free either.
 
 ## Relationship to ADR-006
 
