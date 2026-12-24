@@ -125,12 +125,18 @@ export const createAccountSubscriptionConnection = (
     const id = nextRequestId++;
     socket.pendingSubscribes.set(id, address);
     socket.pendingAddresses.add(address);
-    socket.send({
-      jsonrpc: '2.0',
-      id,
-      method: 'accountSubscribe',
-      params: [address, { encoding: 'base64', commitment: 'confirmed' }],
-    });
+    try {
+      socket.send({
+        jsonrpc: '2.0',
+        id,
+        method: 'accountSubscribe',
+        params: [address, { encoding: 'base64', commitment: 'confirmed' }],
+      });
+    } catch (err) {
+      socket.pendingSubscribes.delete(id);
+      socket.pendingAddresses.delete(address);
+      throw err;
+    }
   };
 
   const sendUnsubscribe = (socket: LiveSocket, subscriptionId: number): void => {

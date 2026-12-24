@@ -50,6 +50,7 @@ const setup = (
     accounts?: (addresses: readonly string[]) => Map<string, FetchedAccount>;
     failFetch?: boolean;
     hangFetchAfter?: number;
+    gateFetches?: boolean;
     throwOnceOn?: (snapshot: CurveSnapshotObserved) => boolean;
     throwOnEndedTimes?: number;
   } = {},
@@ -63,6 +64,7 @@ const setup = (
   let thrown = false;
   let endedThrowsLeft = options.throwOnEndedTimes ?? 0;
   const sweepWaiters = new Set<() => void>();
+  const heldFetches: Array<() => void> = [];
 
   const clock: Clock = {
     now: () => new Date(Date.UTC(2026, 11, 23) + nowMs),
@@ -101,6 +103,9 @@ const setup = (
       if (options.hangFetchAfter !== undefined && fetchCalls.length > options.hangFetchAfter) {
         return new Promise<Map<string, FetchedAccount>>(() => {});
       }
+      if (options.gateFetches === true) {
+        await new Promise<void>((resolve) => heldFetches.push(resolve));
+      }
       return options.accounts?.(addresses) ?? new Map();
     },
     emit: (event) => {
@@ -132,6 +137,11 @@ const setup = (
     unsubscribed,
     fetchCalls,
     fetchSources,
+    releaseFetch: async () => {
+      heldFetches.shift()?.();
+      await flush();
+      await flush();
+    },
     advance: (ms: number) => {
       nowMs += ms;
     },
@@ -584,18 +594,52 @@ describe('shutdown and failure paths', () => {
 
     expect(harness.fetchCalls.flat()).toEqual([one.curveAddress, two.curveAddress]);
 
-    expect(harness.tracker.stats().readFailures).toBe(1);
+    expect(harness.tracker.stats()).toMatchObject({ readFailures: 0, consumerFailures: 1 });
     expect(harness.snapshots().filter((s) => s.source === 'backfill')).toHaveLength(1);
     expect(harness.snapshots().filter((s) => s.source === 'initial_read')).toHaveLength(2);
+    await harness.stop();
+  });
+
+  test('no read goes out once the tracker has stopped', async () => {
+    const one = fixture('standard_traded');
+    const two = fixture('mayhem_live');
+    const harness = setup({ gateFetches: true });
+    await harness.track(launchOf(one.mint));
+    await harness.track(launchOf(two.mint));
+    expect(harness.fetchCalls).toEqual([[one.curveAddress]]);
+
+    await harness.stop();
+    await harness.releaseFetch();
+
+    expect(harness.fetchCalls).toEqual([[one.curveAddress]]);
+    expect(harness.snapshots()).toEqual([]);
+  });
+
+  test('a read for a coin that ended is not applied when the same mint is tracked again', async () => {
+    const one = fixture('standard_traded');
+    const harness = setup({
+      gateFetches: true,
+      accounts: (addresses) =>
+        new Map(addresses.map((a) => [a, { slot: 7n, dataBase64: one.dataBase64 }])),
+    });
+    await harness.track(launchOf(one.mint));
+    harness.tracker.handle({ type: 'subscribe_failed', address: one.curveAddress, reason: 'x' });
+    await harness.tracker.track(launchOf(one.mint));
+    expect(harness.tracker.stats().tracking).toBe(1);
+
+    await harness.releaseFetch();
+
+    expect(harness.snapshots()).toEqual([]);
     await harness.stop();
   });
 
   test('a migrated curve still ends tracking when the consumer throws on its snapshot', async () => {
     const harness = setup({ throwOnceOn: () => true });
     await harness.track(launchOf(fixture('mayhem_migrated').mint));
-    expect(() => notifyWith(harness, 'mayhem_migrated', 50n)).toThrow('consumer');
+    notifyWith(harness, 'mayhem_migrated', 50n);
 
     expect(harness.ended()).toEqual([expect.objectContaining({ reason: 'migrated' })]);
+    expect(harness.tracker.stats().consumerFailures).toBe(1);
     await harness.stop();
   });
 });

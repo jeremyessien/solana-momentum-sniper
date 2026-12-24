@@ -31,6 +31,7 @@ const setup = (options: { maxSubscriptions?: number; failSend?: boolean } = {}) 
   const logLines: string[] = [];
   let nowMs = 0;
   const watchdogWaiters = new Set<{ resolve: () => void }>();
+  let sendFailuresLeft = 0;
 
   const clock: Clock = {
     now: () => new Date('2026-12-23T00:00:00Z'),
@@ -72,6 +73,10 @@ const setup = (options: { maxSubscriptions?: number; failSend?: boolean } = {}) 
     return {
       send: (data) => {
         if (options.failSend === true) throw new Error('send failed');
+        if (sendFailuresLeft > 0) {
+          sendFailuresLeft -= 1;
+          throw new Error('send failed');
+        }
         sent.push(data);
       },
       close: () => {
@@ -143,6 +148,9 @@ const setup = (options: { maxSubscriptions?: number; failSend?: boolean } = {}) 
       nowMs += ms;
     },
     pendingWatchdogs: () => watchdogWaiters.size,
+    failNextSend: () => {
+      sendFailuresLeft += 1;
+    },
   };
 };
 
@@ -575,6 +583,20 @@ describe('reconnecting', () => {
     await flush();
 
     expect(harness.sleepCalls).toEqual([1_000, 1_000]);
+    await harness.stop();
+  });
+
+  test('a subscribe whose send failed is sent again when the account is subscribed again', async () => {
+    const harness = setup();
+    await openWith(harness);
+    harness.failNextSend();
+    harness.connection.subscribe(CURVE_A);
+    harness.connection.unsubscribe(CURVE_A);
+    harness.connection.subscribe(CURVE_A);
+
+    expect(harness.socket(0).requests()).toEqual([
+      expect.objectContaining({ method: 'accountSubscribe', params: [CURVE_A, expect.anything()] }),
+    ]);
     await harness.stop();
   });
 

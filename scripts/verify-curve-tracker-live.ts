@@ -326,6 +326,7 @@ const checks = {
     MIN_SNAPSHOT_COVERAGE,
   noDecodeFailures: statsBeforeStop.decodeFailures === 0,
   noReadFailures: statsBeforeStop.readFailures === 0,
+  noConsumerFailures: statsBeforeStop.consumerFailures === 0,
   noSubscribeFailures: statsBeforeStop.subscribeFailures === 0,
   reserveInvariantHolds: reserveViolations.length === 0,
   slotsIncreasePerCoin: slotOrderBreaks === 0,
@@ -336,6 +337,8 @@ const checks = {
     reconnect !== undefined &&
     trackedAcrossDrop.every((mint) => reconnect.addresses.includes(curveByMint.get(mint) ?? '')),
   reconnectGapLogged: restoredLogs.some((entry) => typeof entry.gapMs === 'number'),
+  // The first connect plus the forced drop. More means the heartbeat or watchdog dropped a healthy socket.
+  onlyTheForcedReconnect: resubscribes.length === 2 && restoredLogs.length === 1,
   notificationsResumedForCoinsTrackedAcrossDrop: resumedAcrossDrop.size > 0,
   reconnectConfirmedTrackedCoins: notReconfirmed.length === 0,
   backfillReadCoveredTrackedCoins: trackedAcrossDrop.length > 0 && backfillReadMissing.length === 0,

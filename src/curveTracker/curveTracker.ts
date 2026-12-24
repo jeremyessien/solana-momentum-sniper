@@ -128,13 +128,18 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
   };
 
   const accept = (
-    curveAddress: string,
+    curve: TrackedCurve,
     slot: bigint,
     dataBase64: string | null,
     source: CurveSnapshotObserved['source'],
   ): void => {
-    const curve = byCurve.get(curveAddress);
-    if (curve === undefined || dataBase64 === null || slot <= curve.lastSlot) return;
+    if (
+      byCurve.get(curve.curveAddress) !== curve ||
+      dataBase64 === null ||
+      slot <= curve.lastSlot
+    ) {
+      return;
+    }
     const decoded = decodeBondingCurve(new Uint8Array(Buffer.from(dataBase64, 'base64')));
     if (decoded.kind === 'err') {
       curve.decodeFailures += 1;
@@ -148,56 +153,59 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
         type: 'snapshot',
         snapshot: {
           mint: curve.mint,
-          curveAddress,
+          curveAddress: curve.curveAddress,
           slot,
           observedAt: clock.now(),
           source,
           state: decoded.value,
         },
       });
+    } catch {
+      consumerFailures += 1;
     } finally {
       if (isMigrated(decoded.value)) end(curve, 'migrated');
     }
   };
 
+  const isCurrent = (curve: TrackedCurve): boolean => byCurve.get(curve.curveAddress) === curve;
+
   const readAccounts = async (
-    addresses: readonly string[],
+    curves: readonly TrackedCurve[],
     source: CurveReadSource,
   ): Promise<void> => {
-    for (let i = 0; i < addresses.length; i += BACKFILL_BATCH_SIZE) {
-      const batch = addresses.slice(i, i + BACKFILL_BATCH_SIZE);
+    for (let i = 0; i < curves.length; i += BACKFILL_BATCH_SIZE) {
+      const batch = curves.slice(i, i + BACKFILL_BATCH_SIZE).filter(isCurrent);
+      if (batch.length === 0) continue;
       let accounts: ReadonlyMap<string, FetchedAccount>;
       try {
-        accounts = await fetchAccounts(batch, source);
+        accounts = await fetchAccounts(
+          batch.map((curve) => curve.curveAddress),
+          source,
+        );
       } catch {
         readFailures += 1;
         continue;
       }
-      for (const address of batch) {
-        const account = accounts.get(address);
-        if (account === undefined) continue;
-        try {
-          accept(address, account.slot, account.dataBase64, source);
-        } catch {
-          readFailures += 1;
-        }
+      for (const curve of batch) {
+        const account = accounts.get(curve.curveAddress);
+        if (account !== undefined) accept(curve, account.slot, account.dataBase64, source);
       }
     }
   };
 
   // Every read goes through here, one call in flight at a time: whatever is queued meanwhile shares
   // the next call, which keeps a reconnect burst far below the provider's request rate limit.
-  const queuedReads = new Map<string, CurveReadSource>();
+  const queuedReads = new Map<string, { curve: TrackedCurve; source: CurveReadSource }>();
   let draining = false;
   const drainReads = async (): Promise<void> => {
     draining = true;
     try {
       while (queuedReads.size > 0) {
-        const batch = [...queuedReads];
+        const batch = [...queuedReads.values()];
         queuedReads.clear();
         for (const source of ['initial_read', 'backfill'] as const) {
-          const addresses = batch.filter(([, s]) => s === source).map(([address]) => address);
-          if (addresses.length > 0) await readAccounts(addresses, source);
+          const curves = batch.filter((read) => read.source === source).map((read) => read.curve);
+          if (curves.length > 0) await readAccounts(curves, source);
         }
       }
     } finally {
@@ -205,7 +213,10 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
     }
   };
   const queueRead = (curve: TrackedCurve): void => {
-    queuedReads.set(curve.curveAddress, curve.snapshots === 0 ? 'initial_read' : 'backfill');
+    queuedReads.set(curve.curveAddress, {
+      curve,
+      source: curve.snapshots === 0 ? 'initial_read' : 'backfill',
+    });
     if (!draining) {
       drainReads().catch(() => {
         readFailures += 1;
@@ -259,9 +270,11 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
 
   const handle = (event: AccountSubscriptionEvent): void => {
     switch (event.type) {
-      case 'notification':
-        accept(event.address, event.slot, event.dataBase64, 'notification');
+      case 'notification': {
+        const curve = byCurve.get(event.address);
+        if (curve !== undefined) accept(curve, event.slot, event.dataBase64, 'notification');
         break;
+      }
       case 'subscribed': {
         const curve = byCurve.get(event.address);
         if (curve === undefined) break;
