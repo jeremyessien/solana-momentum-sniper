@@ -6,13 +6,13 @@ import {
   getProgramDerivedAddress,
   type Signature,
 } from '@solana/kit';
+import { decodeBondingCurve } from '../src/curveTracker/decodeBondingCurve.js';
+import { loadConfig } from '../src/infrastructure/config/configLoader.js';
 import {
   classifyBondingCurve,
   DEFAULT_ADDRESS,
-  decodeBondingCurve,
   WRAPPED_SOL_MINT,
-} from '../src/curveTracker/decodeBondingCurve.js';
-import { loadConfig } from '../src/infrastructure/config/configLoader.js';
+} from '../src/shared/bondingCurveState.js';
 
 const PUMP_PROGRAM = address('6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P');
 const SAMPLE_SIZE = 12;

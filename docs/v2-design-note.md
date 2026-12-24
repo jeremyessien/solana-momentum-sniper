@@ -119,19 +119,25 @@ What each new piece needs, and nothing more:
      - *mayhem*
      - *non-SOL quote*
 
-   It stops tracking for one of three reasons, each published as `trackingEnded`:
+   It stops tracking for one of these reasons, each published as a tracking-ended event (names as in the code since #45):
 
    | Reason | Trigger |
    |---|---|
-   | `completed` | The `complete` flag becomes true |
+   | `migrated` | The curve is complete and all four reserves are zero, which is what migration leaves |
    | `window_elapsed` | 30 minutes have passed |
-   | `shutdown` | The process is stopping |
+   | `subscribe_failed` | Helius refused the subscription |
+   | `at_capacity` | 900 curves are already tracked |
+   | `stopped` | The process is stopping |
 
-   The curve's `complete` flag is the **primary** graduation signal. PumpPortal's migration event is a cross-check: it missed 2 of 7 completions in the measured hour.
+   A curve that is `complete` but not yet emptied keeps being tracked until it migrates or the window ends. The curve is the **primary** graduation signal. PumpPortal's migration event is a cross-check: it missed 2 of 7 completions in the measured hour.
 3. **Store (SQLite, fresh schema).** The v1 engine is kept: the migration runner, transactions and bigint handling. Tables are rebuilt:
-   - `tokens`: one row per launch, holding classification and outcome
-   - `curve_snapshots`: append-only, one row per notification, with slot, receive time, reserves and a flag
-   - `feed_gaps`: disconnect and reconnect intervals, so analysis knows what coverage is missing
+   - `launches`: one row per launch, holding classification and outcome
+   - `curve_snapshots`: append-only, one row per stored curve update, with slot, receive time, source, reserves and the complete flag, keyed to its launch by integer id (about 94 bytes a row, measured)
+   - `pump_migrations`: every PumpPortal migration event, tracked or not
+   - `sessions`: process start and stop, with what each session wrote, dropped and refused
+   - `feed_gaps`: when a feed dropped and when it came back, left open if it never did, so analysis knows what coverage is missing
+
+   The tables are added by migration 0002 next to the v1 ones (#51).
 
    Fix carried over: `auto_vacuum` must be set **before** `journal_mode = WAL`, with a test that reads it back (see Ground truth).
 4. **RugCheck sampler (hypothesis test only).** When a standard coin's progress first crosses 50% and 69%, fetch its RugCheck report once and store `topHolders[0]` next to our exact curve share. This answers directly how often RugCheck's top holder is the curve, and how its percentage compares with true progress. Rate: a few calls per minute, far below the observed limit of about 15/s.

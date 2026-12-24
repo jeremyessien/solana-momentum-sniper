@@ -110,7 +110,12 @@ describe('createSqliteEventStore', () => {
       )
       .all() as { name: string }[];
     expect(tables.map((t) => t.name)).toEqual([
+      'curve_snapshots',
+      'feed_gaps',
+      'launches',
       'lifecycle_events',
+      'pump_migrations',
+      'sessions',
       'tracked_tokens',
       'trade_events',
     ]);

@@ -1,7 +1,6 @@
-import type { BondingCurveState } from '../shared/bondingCurveState.js';
+import { type BondingCurveState, classifyBondingCurve } from '../shared/bondingCurveState.js';
 import type { LaunchConstants } from '../shared/launchConstants.js';
 import { err, ok, type Result } from '../shared/result.js';
-import { classifyBondingCurve } from './decodeBondingCurve.js';
 
 const BASIS_POINTS = 10_000n;
 export const MAYHEM_VAULT_SUPPLY = 1_000_000_000_000_000n;

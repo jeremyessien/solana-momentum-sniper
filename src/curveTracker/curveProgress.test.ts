@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
-import type { BondingCurveState } from '../shared/bondingCurveState.js';
+import { type BondingCurveState, classifyBondingCurve } from '../shared/bondingCurveState.js';
 import type { LaunchConstants } from '../shared/launchConstants.js';
 import {
   checkQuoteInvariant,
@@ -10,7 +10,7 @@ import {
   curveProgressBps,
   MAYHEM_VAULT_SUPPLY,
 } from './curveProgress.js';
-import { classifyBondingCurve, decodeBondingCurve } from './decodeBondingCurve.js';
+import { decodeBondingCurve } from './decodeBondingCurve.js';
 import { decodePumpGlobal } from './decodePumpGlobal.js';
 
 const FIXTURES_DIR = path.resolve(

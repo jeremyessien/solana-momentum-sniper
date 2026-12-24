@@ -1,8 +1,8 @@
 import { getAddressDecoder } from '@solana/kit';
-import type {
-  BondingCurveClass,
-  BondingCurveDecodeError,
-  BondingCurveState,
+import {
+  type BondingCurveDecodeError,
+  type BondingCurveState,
+  DEFAULT_ADDRESS,
 } from '../shared/bondingCurveState.js';
 import { err, ok, type Result } from '../shared/result.js';
 
@@ -17,9 +17,6 @@ const MAYHEM_OFFSET = 81;
 const QUOTE_MINT_OFFSET = 83;
 const ADDRESS_LENGTH = 32;
 const MINIMUM_LENGTH = COMPLETE_OFFSET + 1;
-
-export const DEFAULT_ADDRESS = '11111111111111111111111111111111';
-export const WRAPPED_SOL_MINT = 'So11111111111111111111111111111111111111112';
 
 const addressDecoder = getAddressDecoder();
 
@@ -68,14 +65,4 @@ export const decodeBondingCurve = (
     isMayhemMode: isMayhemMode.value,
     quoteMint,
   });
-};
-
-export const classifyBondingCurve = (
-  state: Pick<BondingCurveState, 'isMayhemMode' | 'quoteMint'>,
-): BondingCurveClass => {
-  if (state.isMayhemMode) return 'mayhem';
-  if (state.quoteMint !== DEFAULT_ADDRESS && state.quoteMint !== WRAPPED_SOL_MINT) {
-    return 'non_sol_quote';
-  }
-  return 'standard';
 };
