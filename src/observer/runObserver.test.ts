@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type Database from 'better-sqlite3';
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import type { FetchedAccount } from '../curveTracker/curveTracker.js';
 import { PUMP_GLOBAL_ADDRESS } from '../curveTracker/decodePumpGlobal.js';
 import type { Clock } from '../infrastructure/clock/clock.js';
@@ -31,6 +31,31 @@ const readFixture = <T>(name: string): T =>
 
 type CurveFixture = { name: string; mint: string; curveAddress: string; dataBase64: string };
 const curves = readFixture<readonly CurveFixture[]>('bonding-curve-accounts.json');
+
+// Deriving a curve address hashes on Node's thread pool, so under load it can finish after the
+// fixed number of event-loop turns these tests wait. The fixture addresses were derived on chain,
+// and curveTracker.test.ts checks the real derivation against them.
+vi.mock('../curveTracker/curveAddress.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../curveTracker/curveAddress.js')>();
+  const known = new Map(
+    (
+      JSON.parse(
+        readFileSync(
+          path.resolve(
+            path.dirname(fileURLToPath(import.meta.url)),
+            '../../tests/fixtures/bonding-curve-accounts.json',
+          ),
+          'utf-8',
+        ),
+      ) as readonly { mint: string; curveAddress: string }[]
+    ).map((f) => [f.mint, f.curveAddress]),
+  );
+  return {
+    ...actual,
+    curveAddressOf: (mint: string): Promise<string> =>
+      known.has(mint) ? Promise.resolve(known.get(mint) as string) : actual.curveAddressOf(mint),
+  };
+});
 const curve = (name: string): CurveFixture => {
   const found = curves.find((c) => c.name === name);
   if (found === undefined) throw new Error(`missing fixture ${name}`);
