@@ -31,8 +31,11 @@ export type PeriodCounts = {
 
 export type BlockGapReason = 'refused' | 'resubscribing';
 
+export type CrashedSessionsClosed = { readonly sessions: number; readonly launches: number };
+
 export type CurveStore = {
-  readonly startSession: () => void;
+  // Closes any earlier session left open by a crash before opening a new one.
+  readonly startSession: () => CrashedSessionsClosed;
   readonly endSession: (reason: string) => void;
   readonly recordLaunch: (launch: LaunchDetected) => void;
   readonly recordSnapshot: (snapshot: CurveSnapshotObserved) => void;
@@ -81,6 +84,44 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
   const { db, clock, logger } = config;
 
   const insertSession = db.prepare('INSERT INTO sessions (started_at_ms) VALUES (?)');
+  const allSessions = db
+    .prepare('SELECT id, started_at_ms, ended_at_ms FROM sessions ORDER BY started_at_ms, id')
+    .safeIntegers(true);
+  // The rule the simulator applies too: a crashed session's data ends at the last snapshot observed
+  // before the next session started, or at its own start if it observed none.
+  const lastObservedBetween = db
+    .prepare(
+      'SELECT max(observed_at_ms) AS t FROM curve_snapshots WHERE observed_at_ms >= ? AND observed_at_ms < ?',
+    )
+    .safeIntegers(true);
+  const markSessionCrashed = db.prepare(
+    "UPDATE sessions SET ended_at_ms = ?, end_reason = 'crashed' WHERE id = ?",
+  );
+  const stopOpenLaunches = db.prepare(
+    "UPDATE launches SET ended_at_ms = ?, end_reason = 'stopped' WHERE session_id = ? AND ended_at_ms IS NULL",
+  );
+  const closeCrashedSessions = db.transaction((nowMs: number): CrashedSessionsClosed => {
+    let sessions = 0;
+    let launches = 0;
+    const rows = allSessions.all() as {
+      id: bigint;
+      started_at_ms: bigint;
+      ended_at_ms: bigint | null;
+    }[];
+    for (const [i, session] of rows.entries()) {
+      if (session.ended_at_ms !== null) continue;
+      // The newest one ends before the session about to start, as it will in the simulator.
+      const nextStart = rows[i + 1]?.started_at_ms ?? BigInt(nowMs);
+      const last = lastObservedBetween.get(session.started_at_ms, nextStart) as {
+        t: bigint | null;
+      };
+      const endedAtMs = last.t ?? session.started_at_ms;
+      markSessionCrashed.run(endedAtMs, session.id);
+      launches += stopOpenLaunches.run(endedAtMs, session.id).changes;
+      sessions += 1;
+    }
+    return { sessions, launches };
+  });
   const closeSession = db.prepare(`
     UPDATE sessions
        SET ended_at_ms = ?, end_reason = ?,
@@ -224,7 +265,10 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
   return {
     startSession: () => {
       if (sessionId !== undefined) throw new Error('curve store: session already started');
-      sessionId = BigInt(insertSession.run(clock.now().getTime()).lastInsertRowid);
+      const nowMs = clock.now().getTime();
+      const closed = closeCrashedSessions(nowMs);
+      sessionId = BigInt(insertSession.run(nowMs).lastInsertRowid);
+      return closed;
     },
     endSession: (reason) => {
       const id = requireSession();
