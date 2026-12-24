@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import Database from 'better-sqlite3';
 import { err, ok, type Result } from '../../shared/result.js';
 
@@ -43,5 +44,16 @@ export const acquireProcessLock = (path: string): Result<ProcessLock, string> =>
     }
     if (attempt < ATTEMPTS) pause(20 + Math.floor(Math.random() * 80));
   }
-  return err(`another process holds ${path}`);
+  // Both of these read as a holder. On macOS, where fcntl locks fail SQLite falls back to a
+  // <path>.lock folder, which outlives a killed process. On any unix it reports a lock the
+  // filesystem refuses (ENOLCK and the like) as busy. Worse and not caught here: on a macOS WebDAV
+  // or read-only mount SQLite takes no lock at all, so keep the data folder on a local disk.
+  if (existsSync(`${path}.lock`)) {
+    return err(
+      `another process holds ${path}, or ${path}.lock is left from a filesystem without file locks`,
+    );
+  }
+  return err(
+    `another process holds ${path} (if none is running, its filesystem may not support file locks)`,
+  );
 };
