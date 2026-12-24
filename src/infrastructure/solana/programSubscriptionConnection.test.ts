@@ -638,6 +638,18 @@ describe('reconnecting', () => {
     await harness.stop();
   });
 
+  test('backoff stops growing at 10 seconds', async () => {
+    const harness = setup();
+    for (let i = 0; i < 6; i += 1) {
+      harness.socket(i).emit({ type: 'error', error: new Error('boom') });
+      await flush();
+      await flush();
+    }
+
+    expect(harness.sleepCalls).toEqual([1_000, 2_000, 4_000, 8_000, 10_000, 10_000]);
+    await harness.stop();
+  });
+
   test('backoff resets after a connection stayed open 30 seconds', async () => {
     const harness = setup();
     harness.socket(0).emit({ type: 'error', error: new Error('boom') });

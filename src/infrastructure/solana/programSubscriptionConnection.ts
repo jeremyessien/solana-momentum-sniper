@@ -2,7 +2,9 @@ import type { Clock } from '../clock/clock.js';
 import type { Logger } from '../logger/logger.js';
 
 const INITIAL_BACKOFF_MS = 1_000;
-const MAX_BACKOFF_MS = 60_000;
+// Each failed attempt already takes up to 15 s to time out, and opening a socket costs one Helius
+// credit, so 10 s keeps retries to a few a minute while noticing a restored network within ~25 s.
+const MAX_BACKOFF_MS = 10_000;
 const STABLE_CONNECTION_MS = 30_000;
 const OPEN_TIMEOUT_MS = 15_000;
 const HEARTBEAT_INTERVAL_MS = 30_000;
