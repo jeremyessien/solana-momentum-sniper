@@ -6,7 +6,13 @@ const MAX_BACKOFF_MS = 60_000;
 const STABLE_CONNECTION_MS = 30_000;
 const OPEN_TIMEOUT_MS = 15_000;
 const HEARTBEAT_INTERVAL_MS = 30_000;
+// The socket is replaced after this long with no frame at all once a heartbeat is out. Any frame
+// counts: Helius sometimes answers a heartbeat late while notifications keep coming.
 const HEARTBEAT_TIMEOUT_MS = 15_000;
+// A request left unanswered this long, on a socket that may still stream notifications, replaces
+// the socket. A fresh one starts with no server state, so every wanted key is subscribed cleanly;
+// patching single requests up on the old one runs into the server reusing ids for repeats.
+export const REQUEST_REPLY_LIMIT_MS = 60_000;
 export const WATCHDOG_INTERVAL_MS = 5_000;
 
 // Helius ignores `ping`. An unsubscribe with an id no subscription can have still gets a reply
@@ -60,7 +66,16 @@ export type ProgramSubscriptionConnection = {
   readonly unsubscribe: (key: bigint) => void;
   readonly bytesReceived: () => number;
   readonly subscribed: () => readonly bigint[];
+  readonly failedUnsubscribes: () => number;
+  readonly unansweredRequestDrops: () => number;
 };
+
+class UnansweredRequestError extends Error {
+  constructor(request: string) {
+    super(`rpc socket left a request unanswered for 60 s: ${request}`);
+    this.name = 'UnansweredRequestError';
+  }
+}
 
 type LiveSocket = {
   readonly send: (message: object) => void;
@@ -69,6 +84,9 @@ type LiveSocket = {
   readonly unsubscribedWhilePending: Set<bigint>;
   readonly subscriptionIdByKey: Map<bigint, number>;
   readonly keyBySubscriptionId: Map<number, bigint>;
+  // Every subscribe and unsubscribe still waiting for its reply, by request id, with its send time.
+  readonly unanswered: Map<number, { readonly sentAtMs: number; readonly request: string }>;
+  readonly pendingUnsubscribes: Set<number>;
 };
 
 export const connectWebSocket: ConnectRpcSocket = (url) => {
@@ -123,6 +141,8 @@ export const createProgramSubscriptionConnection = (
   let live: LiveSocket | undefined;
   let nextRequestId = 1;
   let bytes = 0;
+  let failedUnsubscribes = 0;
+  let unansweredRequestDrops = 0;
 
   // One request per key at a time, so an old reply can never be mistaken for a newer attempt.
   const sendSubscribe = (socket: LiveSocket, key: bigint): void => {
@@ -137,18 +157,31 @@ export const createProgramSubscriptionConnection = (
       socket.pendingKeys.delete(key);
       throw err;
     }
+    socket.unanswered.set(id, { sentAtMs: clock.monotonicMs(), request: `subscribe ${key}` });
   };
 
   const sendUnsubscribe = (socket: LiveSocket, subscriptionId: number): void => {
-    socket.send({
-      jsonrpc: '2.0',
-      id: nextRequestId++,
-      method: 'programUnsubscribe',
-      params: [subscriptionId],
+    const id = nextRequestId++;
+    socket.send({ jsonrpc: '2.0', id, method: 'programUnsubscribe', params: [subscriptionId] });
+    socket.unanswered.set(id, {
+      sentAtMs: clock.monotonicMs(),
+      request: `unsubscribe ${subscriptionId}`,
     });
+    socket.pendingUnsubscribes.add(id);
   };
 
   const handleReply = (socket: LiveSocket, id: number, message: RpcMessage): void => {
+    socket.unanswered.delete(id);
+    if (socket.pendingUnsubscribes.delete(id)) {
+      if (message.result !== true) {
+        failedUnsubscribes += 1;
+        logger.warn(
+          { error: message.error?.message ?? String(message.result) },
+          'program unsubscribe failed',
+        );
+      }
+      return;
+    }
     const key = socket.pendingSubscribes.get(id);
     if (key === undefined) return;
     socket.pendingSubscribes.delete(id);
@@ -205,6 +238,7 @@ export const createProgramSubscriptionConnection = (
       let openedAtMs: number | undefined;
       let lastHeartbeatSentMs = startedAtMs;
       let outstandingHeartbeat: { readonly id: number; readonly sentAtMs: number } | undefined;
+      let lastFrameAtMs = startedAtMs;
       const watchdogStop = new AbortController();
       const socket = connect(url);
       const current: LiveSocket = {
@@ -214,6 +248,8 @@ export const createProgramSubscriptionConnection = (
         unsubscribedWhilePending: new Set(),
         subscriptionIdByKey: new Map(),
         keyBySubscriptionId: new Map(),
+        unanswered: new Map(),
+        pendingUnsubscribes: new Set(),
       };
 
       const finish = (complete: () => void): void => {
@@ -253,9 +289,12 @@ export const createProgramSubscriptionConnection = (
             if (nowMs - startedAtMs >= OPEN_TIMEOUT_MS) fail('rpc socket did not open in time');
           } else if (
             outstandingHeartbeat !== undefined &&
-            nowMs - outstandingHeartbeat.sentAtMs >= HEARTBEAT_TIMEOUT_MS
+            nowMs - Math.max(outstandingHeartbeat.sentAtMs, lastFrameAtMs) >= HEARTBEAT_TIMEOUT_MS
           ) {
             fail('rpc socket stopped answering');
+          } else if (oldestUnanswered(nowMs).ageMs >= REQUEST_REPLY_LIMIT_MS) {
+            unansweredRequestDrops += 1;
+            finish(() => reject(new UnansweredRequestError(oldestUnanswered(nowMs).request)));
           } else if (
             outstandingHeartbeat === undefined &&
             nowMs - lastHeartbeatSentMs >= HEARTBEAT_INTERVAL_MS
@@ -269,10 +308,22 @@ export const createProgramSubscriptionConnection = (
         }
       };
 
+      const oldestUnanswered = (nowMs: number): { ageMs: number; request: string } => {
+        let oldest =
+          outstandingHeartbeat === undefined
+            ? { ageMs: 0, request: 'none' }
+            : { ageMs: nowMs - outstandingHeartbeat.sentAtMs, request: 'heartbeat' };
+        for (const { sentAtMs, request } of current.unanswered.values()) {
+          if (nowMs - sentAtMs > oldest.ageMs) oldest = { ageMs: nowMs - sentAtMs, request };
+        }
+        return oldest;
+      };
+
       const onAbort = (): void => finish(resolve);
 
       const handleMessage = (data: string): void => {
         bytes += Buffer.byteLength(data, 'utf8');
+        lastFrameAtMs = clock.monotonicMs();
         let message: RpcMessage;
         try {
           message = JSON.parse(data) as RpcMessage;
@@ -360,7 +411,13 @@ export const createProgramSubscriptionConnection = (
           droppedAtMs = clock.monotonicMs();
           config.onDropped?.(clock.now());
         }
-        if (openedAtMs !== undefined && clock.monotonicMs() - openedAtMs >= STABLE_CONNECTION_MS) {
+        // A socket replaced for an unanswered request was up for at least a minute, but that
+        // doesn't make it stable: if the same request goes unanswered each time, back off.
+        if (
+          !(err instanceof UnansweredRequestError) &&
+          openedAtMs !== undefined &&
+          clock.monotonicMs() - openedAtMs >= STABLE_CONNECTION_MS
+        ) {
           backoffMs = INITIAL_BACKOFF_MS;
         }
         logger.warn({ err, backoffMs }, 'rpc subscription connection dropped; reconnecting');
@@ -424,6 +481,8 @@ export const createProgramSubscriptionConnection = (
       }
     },
     bytesReceived: () => bytes,
+    failedUnsubscribes: () => failedUnsubscribes,
+    unansweredRequestDrops: () => unansweredRequestDrops,
     subscribed: () => [...wanted],
   };
 };

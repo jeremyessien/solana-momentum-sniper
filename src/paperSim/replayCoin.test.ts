@@ -48,6 +48,7 @@ const snap = (offsetMs: number, reserves: CurveReserves, complete = false): Curv
 const coin = (snapshots: CurveSnapshot[]): CoinHistory => ({
   launchId: 7,
   detectedAtMs: T0,
+  creationBlock: 0,
   windowEndMs: T0 + 30 * 60_000,
   snapshots,
 });

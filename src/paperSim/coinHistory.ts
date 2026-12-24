@@ -13,6 +13,7 @@ export type CurveSnapshot = {
 export type CoinHistory = {
   readonly launchId: number;
   readonly detectedAtMs: number;
+  readonly creationBlock: number;
   readonly windowEndMs: number;
   // In observed order, which within a coin is also slot order.
   readonly snapshots: readonly CurveSnapshot[];
@@ -76,10 +77,15 @@ export const listTradableCoins = (db: Database.Database): TradableCoins => {
   return { launchIds, dataEndMs, excluded };
 };
 
-// Holes are the times no session was recording, and Helius gaps within a session. A session that
-// crashed has no end time, so its data is taken to end at the last snapshot observed before the next
-// session started.
-export const readDataHoles = (db: Database.Database): readonly TimeInterval[] => {
+type SessionSpan = {
+  readonly id: number;
+  readonly startedAtMs: number;
+  readonly dataEndMs: number;
+};
+
+// A session that crashed has no end time, so its data is taken to end at the last snapshot observed
+// before the next session started. The last session may still be running.
+const readSessionSpans = (db: Database.Database): readonly SessionSpan[] => {
   const sessions = (
     db
       .prepare('SELECT id, started_at_ms, ended_at_ms FROM sessions ORDER BY started_at_ms, id')
@@ -95,22 +101,42 @@ export const readDataHoles = (db: Database.Database): readonly TimeInterval[] =>
       'SELECT max(observed_at_ms) AS t FROM curve_snapshots WHERE observed_at_ms >= ? AND observed_at_ms < ?',
     )
     .safeIntegers(true);
-  const holes: TimeInterval[] = [];
-  // Where each session's data ends; the last session may still be running.
-  const dataEndBySession = new Map<number, number>();
-  for (const [i, session] of sessions.entries()) {
+  return sessions.map((session, i) => {
     const next = sessions[i + 1];
-    if (next === undefined) {
-      dataEndBySession.set(session.id, session.endedAtMs ?? Number.MAX_SAFE_INTEGER);
-      break;
+    let dataEndMs = session.endedAtMs;
+    if (dataEndMs === undefined) {
+      if (next === undefined) dataEndMs = Number.MAX_SAFE_INTEGER;
+      else {
+        const row = lastObserved.get(session.startedAtMs, next.startedAtMs) as { t: bigint | null };
+        dataEndMs = optionalNumber(row.t) ?? session.startedAtMs;
+      }
     }
-    let endMs = session.endedAtMs;
-    if (endMs === undefined) {
-      const row = lastObserved.get(session.startedAtMs, next.startedAtMs) as { t: bigint | null };
-      endMs = optionalNumber(row.t) ?? session.startedAtMs;
+    return { id: session.id, startedAtMs: session.startedAtMs, dataEndMs };
+  });
+};
+
+// A gap never closed lasts until its session's data ends; after that, the hole between sessions
+// takes over.
+const capOpenGap = (
+  spans: readonly SessionSpan[],
+  sessionId: number,
+  fromMs: number,
+  closedAtMs: number | undefined,
+): TimeInterval => {
+  const toMs =
+    closedAtMs ?? spans.find((s) => s.id === sessionId)?.dataEndMs ?? Number.MAX_SAFE_INTEGER;
+  return { fromMs, toMs: Math.max(fromMs, toMs) };
+};
+
+// Holes every coin shares: the times no session was recording, and Helius gaps within a session.
+export const readDataHoles = (db: Database.Database): readonly TimeInterval[] => {
+  const spans = readSessionSpans(db);
+  const holes: TimeInterval[] = [];
+  for (const [i, span] of spans.entries()) {
+    const next = spans[i + 1];
+    if (next !== undefined && next.startedAtMs > span.dataEndMs) {
+      holes.push({ fromMs: span.dataEndMs, toMs: next.startedAtMs });
     }
-    dataEndBySession.set(session.id, endMs);
-    if (next.startedAtMs > endMs) holes.push({ fromMs: endMs, toMs: next.startedAtMs });
   }
   const gaps = db
     .prepare(
@@ -119,16 +145,49 @@ export const readDataHoles = (db: Database.Database): readonly TimeInterval[] =>
     .safeIntegers(true)
     .all() as { session_id: bigint; dropped_at_ms: bigint; restored_at_ms: bigint | null }[];
   for (const gap of gaps) {
-    const fromMs = asNumber(gap.dropped_at_ms);
-    // A gap never restored lasts until its session's data ends; after that, the hole between
-    // sessions takes over.
-    const toMs =
-      optionalNumber(gap.restored_at_ms) ??
-      dataEndBySession.get(asNumber(gap.session_id)) ??
-      Number.MAX_SAFE_INTEGER;
-    holes.push({ fromMs, toMs: Math.max(fromMs, toMs) });
+    holes.push(
+      capOpenGap(
+        spans,
+        asNumber(gap.session_id),
+        asNumber(gap.dropped_at_ms),
+        optionalNumber(gap.restored_at_ms),
+      ),
+    );
   }
   return holes.sort((a, b) => a.fromMs - b.fromMs);
+};
+
+// Holes only the coins created in one block share: the block was refused, or was waiting for its
+// subscription to be confirmed again after a reconnect. Databases before schema 4 have none.
+export const readBlockHoles = (
+  db: Database.Database,
+): ReadonlyMap<number, readonly TimeInterval[]> => {
+  const byBlock = new Map<number, TimeInterval[]>();
+  const table = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'block_gaps'")
+    .get();
+  if (table === undefined) return byBlock;
+  const spans = readSessionSpans(db);
+  const rows = db
+    .prepare('SELECT session_id, block, opened_at_ms, confirmed_at_ms FROM block_gaps')
+    .safeIntegers(true)
+    .all() as {
+    session_id: bigint;
+    block: bigint;
+    opened_at_ms: bigint;
+    confirmed_at_ms: bigint | null;
+  }[];
+  for (const row of rows) {
+    const block = asNumber(row.block);
+    const hole = capOpenGap(
+      spans,
+      asNumber(row.session_id),
+      asNumber(row.opened_at_ms),
+      optionalNumber(row.confirmed_at_ms),
+    );
+    byBlock.set(block, [...(byBlock.get(block) ?? []), hole]);
+  }
+  return byBlock;
 };
 
 type SnapshotRow = {
@@ -142,7 +201,9 @@ type SnapshotRow = {
 };
 
 export const createCoinReader = (db: Database.Database) => {
-  const launch = db.prepare('SELECT detected_at_ms FROM launches WHERE id = ?').safeIntegers(true);
+  const launch = db
+    .prepare('SELECT detected_at_ms, creation_slot FROM launches WHERE id = ?')
+    .safeIntegers(true);
   const snapshots = db
     .prepare(
       `SELECT slot, observed_at_ms, virtual_token_reserves, virtual_quote_reserves,
@@ -153,7 +214,9 @@ export const createCoinReader = (db: Database.Database) => {
     .safeIntegers(true);
 
   return (launchId: number): Result<CoinHistory, ReadError> => {
-    const row = launch.get(launchId) as { detected_at_ms: bigint } | undefined;
+    const row = launch.get(launchId) as
+      | { detected_at_ms: bigint; creation_slot: bigint | null }
+      | undefined;
     if (row === undefined) return err({ kind: 'unknown_launch', launchId });
     const detectedAtMs = asNumber(row.detected_at_ms);
     const windowEndMs = detectedAtMs + TRACKING_WINDOW_MS;
@@ -170,6 +233,7 @@ export const createCoinReader = (db: Database.Database) => {
       },
       complete: r.complete === 1n,
     }));
-    return ok({ launchId, detectedAtMs, windowEndMs, snapshots: out });
+    const creationBlock = row.creation_slot === null ? -1 : asNumber(row.creation_slot >> 8n);
+    return ok({ launchId, detectedAtMs, creationBlock, windowEndMs, snapshots: out });
   };
 };

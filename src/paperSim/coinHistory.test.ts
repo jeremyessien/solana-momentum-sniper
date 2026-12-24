@@ -3,7 +3,12 @@ import { beforeEach, describe, expect, test } from 'vitest';
 import { TRACKING_WINDOW_MS } from '../curveTracker/curveTracker.js';
 import { createLogger } from '../infrastructure/logger/logger.js';
 import { openDatabase } from '../infrastructure/store/openDatabase.js';
-import { createCoinReader, listTradableCoins, readDataHoles } from './coinHistory.js';
+import {
+  createCoinReader,
+  listTradableCoins,
+  readBlockHoles,
+  readDataHoles,
+} from './coinHistory.js';
 
 const logger = createLogger({ level: 'error', isDevelopment: false }, { write: () => {} });
 const T0 = 1_800_000_000_000;
@@ -77,6 +82,7 @@ describe('createCoinReader', () => {
     if (result.kind === 'err') throw new Error(result.error.kind);
     const { snapshots, windowEndMs, detectedAtMs } = result.value;
     expect(detectedAtMs).toBe(T0);
+    expect(result.value.creationBlock).toBe(0);
     expect(windowEndMs).toBe(T0 + TRACKING_WINDOW_MS);
     expect(snapshots.map((s) => s.slot)).toEqual([11, 12]);
     expect(snapshots[0]?.reserves.realTokenReserves).toBe(790_000_000_000_000n);
@@ -123,5 +129,34 @@ describe('readDataHoles', () => {
       { fromMs: T0 + 60_000, toMs: T0 + 62_000 },
       { fromMs: T0 + 70_000, toMs: Number.MAX_SAFE_INTEGER },
     ]);
+  });
+});
+
+describe('readBlockHoles', () => {
+  test('groups block gaps by block, and ends an open one with the data of its session', () => {
+    session(2, T0 + 3_600_000, null);
+    const id = launch('created', T0);
+    snapshot(id, 1, T0 + 5_000, 793_000_000_000_000n);
+    db.prepare(
+      `INSERT INTO block_gaps (session_id, block, reason, opened_at_ms, confirmed_at_ms) VALUES
+         (1, 7, 'resubscribing', ?, ?), (1, 7, 'refused', ?, NULL), (2, 9, 'refused', ?, NULL)`,
+    ).run(T0 + 1_000, T0 + 1_200, T0 + 2_000, T0 + 3_700_000);
+    expect(readBlockHoles(db)).toEqual(
+      new Map([
+        [
+          7,
+          [
+            { fromMs: T0 + 1_000, toMs: T0 + 1_200 },
+            { fromMs: T0 + 2_000, toMs: T0 + 5_000 },
+          ],
+        ],
+        [9, [{ fromMs: T0 + 3_700_000, toMs: Number.MAX_SAFE_INTEGER }]],
+      ]),
+    );
+  });
+
+  test('is empty on a database from before block gaps were recorded', () => {
+    db.exec('DROP TABLE block_gaps');
+    expect(readBlockHoles(db).size).toBe(0);
   });
 });

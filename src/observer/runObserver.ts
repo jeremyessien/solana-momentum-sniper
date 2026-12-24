@@ -103,7 +103,10 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
   if (deps.signal.aborted) return { kind: 'stopped', reason: 'signal' };
 
   const store = createCurveStore({ db, clock, logger });
-  store.startSession();
+  const crashed = store.startSession();
+  if (crashed.sessions > 0) {
+    logger.warn(crashed, 'closed sessions left open by a crash');
+  }
   const startedAtMs = clock.monotonicMs();
   let lastCreatedLaunchAtMs: number | undefined;
   let lastNotificationAtMs: number | undefined;
@@ -112,6 +115,17 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
   const flaggedCurves = new Set<string>();
   let invariantViolations = 0;
   let refusedSubscriptions = 0;
+  let gapWriteFailures = 0;
+  // Gap rows are bookkeeping for later analysis. A failed write is logged and counted, never thrown:
+  // these run inside socket handlers, where a throw would drop a frame or end the process.
+  const recordGap = (what: string, write: () => void): void => {
+    try {
+      write();
+    } catch (err) {
+      gapWriteFailures += 1;
+      logger.error({ err, what }, 'gap row not recorded');
+    }
+  };
   let heliusCalls = 0;
   const fetchAccounts: ReadAccounts = (addresses) => {
     heliusCalls += 1;
@@ -149,11 +163,18 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         return;
       case 'subscribed':
         tracker.handleBlockSubscribed(event.key);
+        recordGap('block confirmed', () => store.recordBlockConfirmed(event.key, clock.now()));
         return;
       case 'resubscribed':
+        recordGap('blocks resubscribing', () =>
+          store.recordBlocksWaiting(event.keys, 'resubscribing', clock.now()),
+        );
         return;
       case 'subscribe_failed':
         refusedSubscriptions += 1;
+        recordGap('block refused', () =>
+          store.recordBlocksWaiting([event.key], 'refused', clock.now()),
+        );
         logger.warn(
           { block: event.key.toString(), reason: event.reason },
           'creation block subscription refused',
@@ -172,11 +193,11 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     onEvent: handleSubscriptionEvent,
     onDropped: (at) => {
       heliusDownSinceMs = clock.monotonicMs();
-      store.recordFeedDropped('helius', at);
+      recordGap('feed dropped', () => store.recordFeedDropped('helius', at));
     },
     onRestored: (at) => {
       heliusDownSinceMs = undefined;
-      store.recordFeedRestored('helius', at);
+      recordGap('feed restored', () => store.recordFeedRestored('helius', at));
     },
     ...(deps.connectRpc === undefined ? {} : { connect: deps.connectRpc }),
   });
@@ -228,6 +249,9 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         ...heliusUsage(),
         invariantViolations,
         refusedSubscriptions,
+        gapWriteFailures,
+        failedUnsubscribes: subscriptions.failedUnsubscribes(),
+        unansweredRequestDrops: subscriptions.unansweredRequestDrops(),
       },
       'observer stats',
     );
@@ -263,6 +287,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         ...heliusUsage(),
         dataErrors: tracker.stats().decodeFailures + invariantViolations,
         refusedSubscriptions,
+        unansweredRequestDrops: subscriptions.unansweredRequestDrops(),
       });
       watchdog = result.state;
       for (const message of result.messages) {

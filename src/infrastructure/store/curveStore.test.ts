@@ -106,6 +106,7 @@ const setup = () => {
   return {
     db,
     store,
+    restart: () => createCurveStore({ db, clock, logger }),
     logLines,
     tracked: (name: string): CurveFixture => {
       const f = fixture(name);
@@ -164,6 +165,86 @@ describe('sessions', () => {
     const h = started();
 
     expect(h.db.prepare('SELECT ended_at_ms FROM sessions').get()).toEqual({ ended_at_ms: null });
+  });
+
+  test('a restart closes a session a crash left open, at its last snapshot, and stops its launches', () => {
+    const h = started();
+    const traded = h.tracked('standard_traded');
+    const mayhem = h.tracked('mayhem_live');
+    h.store.recordSnapshot(snapshotOf(traded, 1n, { observedAt: new Date(T0 + 400) }));
+    h.store.recordSnapshot(snapshotOf(traded, 2n, { observedAt: new Date(T0 + 900) }));
+    h.store.recordTrackingEnded(endedOf(mayhem));
+    h.store.flush();
+    h.advance(60_000);
+
+    const next = h.restart();
+    expect(next.startSession()).toEqual({ sessions: 1, launches: 1 });
+    expect(h.db.prepare('SELECT id, ended_at_ms, end_reason FROM sessions').all()).toEqual([
+      { id: 1n, ended_at_ms: BigInt(T0 + 900), end_reason: 'crashed' },
+      { id: 2n, ended_at_ms: null, end_reason: null },
+    ]);
+    expect(h.launchRow(traded.curveAddress)).toMatchObject({
+      ended_at_ms: BigInt(T0 + 900),
+      end_reason: 'stopped',
+    });
+    expect(h.launchRow(mayhem.curveAddress)).toMatchObject({
+      ended_at_ms: BigInt(T0 + 1_800_000),
+      end_reason: 'window_elapsed',
+    });
+  });
+
+  test('two sessions left open, as before this close existed, each end at their own last snapshot', () => {
+    const h = started();
+    const traded = h.tracked('standard_traded');
+    h.store.recordSnapshot(snapshotOf(traded, 1n, { observedAt: new Date(T0 + 400) }));
+    h.store.recordSnapshot(snapshotOf(traded, 2n, { observedAt: new Date(T0 + 20_000) }));
+    h.store.flush();
+    h.db.prepare('INSERT INTO sessions (started_at_ms) VALUES (?)').run(T0 + 10_000);
+    h.advance(30_000);
+
+    const next = h.restart();
+    expect(next.startSession()).toEqual({ sessions: 2, launches: 1 });
+    expect(h.db.prepare('SELECT id, ended_at_ms, end_reason FROM sessions').all()).toEqual([
+      { id: 1n, ended_at_ms: BigInt(T0 + 400), end_reason: 'crashed' },
+      { id: 2n, ended_at_ms: BigInt(T0 + 20_000), end_reason: 'crashed' },
+      { id: 3n, ended_at_ms: null, end_reason: null },
+    ]);
+  });
+
+  test('after a clock step back, a crashed session ends before the new session starts', () => {
+    const h = started();
+    const traded = h.tracked('standard_traded');
+    h.store.recordSnapshot(snapshotOf(traded, 1n, { observedAt: new Date(T0 + 400) }));
+    h.store.recordSnapshot(snapshotOf(traded, 2n, { observedAt: new Date(T0 + 10_000) }));
+    h.store.flush();
+    h.advance(5_000);
+
+    h.restart().startSession();
+    expect(h.db.prepare('SELECT id, started_at_ms, ended_at_ms FROM sessions').all()).toEqual([
+      { id: 1n, started_at_ms: BigInt(T0), ended_at_ms: BigInt(T0 + 400) },
+      { id: 2n, started_at_ms: BigInt(T0 + 5_000), ended_at_ms: null },
+    ]);
+  });
+
+  test('a session that observed nothing before it crashed ends at its start', () => {
+    const h = started();
+    h.advance(5_000);
+    const next = h.restart();
+    expect(next.startSession()).toEqual({ sessions: 1, launches: 0 });
+    expect(h.db.prepare('SELECT ended_at_ms FROM sessions WHERE id = 1').get()).toEqual({
+      ended_at_ms: BigInt(T0),
+    });
+  });
+
+  test('a cleanly ended session is left as it was', () => {
+    const h = started();
+    h.advance(1_000);
+    h.store.endSession('shutdown');
+    const next = h.restart();
+    expect(next.startSession()).toEqual({ sessions: 0, launches: 0 });
+    expect(h.db.prepare('SELECT end_reason FROM sessions WHERE id = 1').get()).toEqual({
+      end_reason: 'shutdown',
+    });
   });
 
   test('writing before a session is started is refused', () => {
@@ -586,6 +667,47 @@ describe('launches', () => {
 
     expect(h.count('curve_snapshots')).toBe(1n);
     expect(h.store.stats().snapshotsRefused).toBe(1);
+  });
+});
+
+describe('block gaps', () => {
+  test('a block waits from its refusal until it is confirmed, once however often it is refused', () => {
+    const h = started();
+    h.store.recordBlocksWaiting([7n], 'refused', new Date(T0 + 1_000));
+    h.store.recordBlocksWaiting([7n, 8n], 'resubscribing', new Date(T0 + 2_000));
+    h.store.recordBlockConfirmed(7n, new Date(T0 + 3_000));
+    h.store.recordBlockConfirmed(9n, new Date(T0 + 3_000));
+    h.store.recordBlocksWaiting([7n], 'refused', new Date(T0 + 4_000));
+
+    expect(
+      h.db
+        .prepare(
+          'SELECT session_id, block, reason, opened_at_ms, confirmed_at_ms FROM block_gaps ORDER BY id',
+        )
+        .all(),
+    ).toEqual([
+      {
+        session_id: 1n,
+        block: 7n,
+        reason: 'refused',
+        opened_at_ms: BigInt(T0 + 1_000),
+        confirmed_at_ms: BigInt(T0 + 3_000),
+      },
+      {
+        session_id: 1n,
+        block: 8n,
+        reason: 'resubscribing',
+        opened_at_ms: BigInt(T0 + 2_000),
+        confirmed_at_ms: null,
+      },
+      {
+        session_id: 1n,
+        block: 7n,
+        reason: 'refused',
+        opened_at_ms: BigInt(T0 + 4_000),
+        confirmed_at_ms: null,
+      },
+    ]);
   });
 });
 

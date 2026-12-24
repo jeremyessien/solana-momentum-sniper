@@ -24,6 +24,7 @@ import {
   GLOBAL_RETRY_DELAY_MS,
   type ObserverOutcome,
   runObserver,
+  STATS_INTERVAL_MS,
   WATCHDOG_INTERVAL_MS,
 } from './runObserver.js';
 
@@ -241,6 +242,7 @@ const setup = (
       return running;
     },
     rows: (sql: string) => db.prepare(sql).all(),
+    exec: (sql: string) => db.exec(sql),
     readAddresses: () => readAddresses,
   };
 };
@@ -410,10 +412,41 @@ describe('a normal run', () => {
       '"reason":"too many filters"',
     );
     expect(h.notified[0]).toMatch(/^🚨 Helius refused \d+ more creation block subscriptions/);
+    const refused = h.rows(
+      "SELECT count(*) AS n, count(confirmed_at_ms) AS confirmed FROM block_gaps WHERE reason = 'refused'",
+    );
+    expect(refused).toEqual([{ n: expect.any(BigInt), confirmed: 0n }]);
+    expect((refused[0] as { n: bigint }).n).toBeGreaterThan(0n);
   });
 });
 
 describe('feed gaps', () => {
+  test('a gap row that fails to write is logged and counted, and the block is still read back', async () => {
+    const h = setup();
+    await settle();
+    h.notify(curveA, CREATED, accountOf(curveA, CREATED));
+    await settle();
+    h.exec('DROP TABLE block_gaps');
+    h.rpcSockets[0]?.close();
+    await settle();
+    h.advance(1_000);
+    h.setReadSlot(CREATED + 300n);
+    h.holds(
+      curveA,
+      accountOf(curveA, CREATED, (d) => d.writeBigUInt64LE(7n, 24)),
+    );
+    await h.release(1_000);
+    await h.release(STATS_INTERVAL_MS);
+    await h.stop();
+
+    expect(
+      h.rows("SELECT slot, real_token_reserves FROM curve_snapshots WHERE source = 'backfill'"),
+    ).toEqual([{ slot: CREATED + 300n, real_token_reserves: 7n }]);
+    expect(h.logLines.some((line) => line.includes('gap row not recorded'))).toBe(true);
+    const stats = h.logLines.filter((line) => line.includes('"msg":"observer stats"')).at(-1);
+    expect(stats).toMatch(/"gapWriteFailures":[1-9]/);
+  });
+
   test('a Helius drop is recorded, and tracked curves are read back once their block is subscribed again', async () => {
     const h = setup();
     await settle();
@@ -438,6 +471,20 @@ describe('feed gaps', () => {
       h.rows("SELECT slot, real_token_reserves FROM curve_snapshots WHERE source = 'backfill'"),
     ).toEqual([{ slot: CREATED + 300n, real_token_reserves: 7n }]);
     expect(h.readAddresses().filter((a) => a === curveA.curveAddress)).toHaveLength(1);
+    // After the reopen, every watched block waited until its subscription was confirmed again.
+    // In this harness the socket opens before the slot is read, so the first connect has nothing to
+    // resubscribe. Live, the slot can win that race, and the first open then records the blocks too.
+    expect(
+      h.rows(
+        `SELECT reason, opened_at_ms, count(*) AS blocks, count(confirmed_at_ms) AS confirmed
+           FROM block_gaps GROUP BY reason, opened_at_ms`,
+      ),
+    ).toEqual([
+      { reason: 'resubscribing', opened_at_ms: BigInt(T0 + 6_000), blocks: 35n, confirmed: 35n },
+    ]);
+    expect(h.rows('SELECT count(*) AS open FROM block_gaps WHERE confirmed_at_ms IS NULL')).toEqual(
+      [{ open: 0n }],
+    );
   });
 
   test('a feed down for 2 minutes raises an alarm through notify, and the all-clear follows', async () => {
