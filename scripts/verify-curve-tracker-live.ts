@@ -96,6 +96,7 @@ const rawFrameByMint = new Map<string, string>();
 const emptyFirstRead = new Set<string>();
 const firstReadDone = new Set<string>();
 const resubscribes: { atMs: number; addresses: readonly string[] }[] = [];
+const completedReads: { atMs: number; addresses: readonly string[] }[] = [];
 let droppedAtMs: number | undefined;
 let liveSocket: RpcSocket | undefined;
 
@@ -121,6 +122,7 @@ const fetchAccounts = async (
     }
     result.set(curve, { slot: response.context.slot, dataBase64 });
   });
+  completedReads.push({ atMs: elapsedMs(), addresses: [...addresses] });
   return result;
 };
 
@@ -261,6 +263,17 @@ const resumedAcrossDrop = new Set(
     .map((s) => s.mint),
 );
 const backfilledAfterDrop = snapshots.filter((s, i) => s.source === 'backfill' && after(i)).length;
+const readAfterReconnect = new Set(
+  completedReads.filter((r) => r.atMs >= reconnectAtMs).flatMap((r) => r.addresses),
+);
+const backfillReadMissing = trackedAcrossDrop.filter(
+  (mint) => !readAfterReconnect.has(curveByMint.get(mint) ?? ''),
+);
+const slotOrderBreaks = [...byMint.values()].filter((list) =>
+  list.some((s, i) => i > 0 && s.slot <= (list[i - 1]?.slot ?? -1n)),
+).length;
+const quoteEvaluated = quoteResults.filter((q) => q.kind !== 'not_applicable').length;
+const notExercised = lateCurves.length === 0 ? ['lateCurvesSeenByNotification'] : [];
 const classes: Record<string, number> = {};
 for (const list of byMint.values()) {
   const first = list[0];
@@ -284,17 +297,20 @@ const checks = {
   noReadFailures: statsBeforeStop.readFailures === 0,
   noSubscribeFailures: statsBeforeStop.subscribeFailures === 0,
   reserveInvariantHolds: reserveViolations.length === 0,
-  quoteInvariantHolds: quoteViolations.length === 0,
+  slotsIncreasePerCoin: slotOrderBreaks === 0,
+  quoteInvariantHolds: quoteEvaluated > 0 && quoteViolations.length === 0,
   progressAlwaysComputes: progressErrors.length === 0,
-  lateCurvesSeenByNotification: lateCurvesSeenByNotification.length === lateCurves.length,
   missingCurveCheckRan: stillMissingAtEnd !== undefined,
   reconnectResubscribedTrackedCoins:
     reconnect !== undefined &&
     trackedAcrossDrop.every((mint) => reconnect.addresses.includes(curveByMint.get(mint) ?? '')),
   reconnectGapLogged: restoredLogs.some((entry) => typeof entry.gapMs === 'number'),
   notificationsResumedForCoinsTrackedAcrossDrop: resumedAcrossDrop.size > 0,
-  backfillAfterDrop: backfilledAfterDrop > 0,
+  backfillReadCoveredTrackedCoins: trackedAcrossDrop.length > 0 && backfillReadMissing.length === 0,
   windowEndedSomeCoins: (endReasons['window_elapsed'] ?? 0) > 0,
+  ...(lateCurves.length > 0 && {
+    lateCurvesSeenByNotification: lateCurvesSeenByNotification.length === lateCurves.length,
+  }),
 };
 const passed = Object.values(checks).every(Boolean);
 
@@ -303,6 +319,7 @@ console.log(
     {
       passed,
       checks,
+      notExercised,
       runSeconds: RUN_MS / 1000,
       launches: launches.size,
       coinsWithSnapshots: byMint.size,
@@ -316,10 +333,12 @@ console.log(
       notYetVisibleAtFirstRead: emptyFirstRead.size,
       lateCurves: lateCurves.length,
       lateCurvesSeenByNotification: lateCurvesSeenByNotification.length,
+      slotOrderBreaks,
       reportedMintWithoutCurve,
       quoteInvariant: {
         holds: quoteResults.filter((q) => q.kind === 'holds').length,
         notApplicable: quoteResults.filter((q) => q.kind === 'not_applicable').length,
+        evaluated: quoteEvaluated,
         violated: quoteViolations.length,
       },
       reserveViolations: reserveViolations
@@ -348,6 +367,7 @@ console.log(
       trackedAcrossDrop: trackedAcrossDrop.length,
       resumedAcrossDrop: resumedAcrossDrop.size,
       backfilledAfterDrop,
+      backfillReadMissing: backfillReadMissing.length,
       bytesReceived: bytes,
       bytesPerMinute: Math.round(bytes / (measuredMs / 60_000)),
       trackerStats: statsBeforeStop,

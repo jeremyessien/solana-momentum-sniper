@@ -61,6 +61,7 @@ export type CurveTrackerStats = {
   readonly refusedAtCapacity: number;
   readonly subscribeFailures: number;
   readonly readFailures: number;
+  readonly consumerFailures: number;
 };
 
 export type CurveTrackerConfig = {
@@ -97,6 +98,7 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
   let refusedAtCapacity = 0;
   let subscribeFailures = 0;
   let readFailures = 0;
+  let consumerFailures = 0;
   let stopped = false;
 
   const end = (curve: TrackedCurve, reason: CurveTrackingEndReason): void => {
@@ -104,17 +106,21 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
     byCurve.delete(curve.curveAddress);
     trackedMints.delete(curve.mint);
     subscriptions.unsubscribe(curve.curveAddress);
-    emit({
-      type: 'ended',
-      ended: {
-        mint: curve.mint,
-        curveAddress: curve.curveAddress,
-        reason,
-        endedAt: clock.now(),
-        snapshots: curve.snapshots,
-        decodeFailures: curve.decodeFailures,
-      },
-    });
+    try {
+      emit({
+        type: 'ended',
+        ended: {
+          mint: curve.mint,
+          curveAddress: curve.curveAddress,
+          reason,
+          endedAt: clock.now(),
+          snapshots: curve.snapshots,
+          decodeFailures: curve.decodeFailures,
+        },
+      });
+    } catch {
+      consumerFailures += 1;
+    }
   };
 
   const accept = (
@@ -209,10 +215,7 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
     if (outcome === 'at_capacity') {
       refusedAtCapacity += 1;
       end(curve, 'at_capacity');
-      return;
     }
-    curve.initialReadsLeft -= 1;
-    await readAccounts([curveAddress], 'initial_read');
   };
 
   const sweep = (): void => {
@@ -234,6 +237,13 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
       case 'notification':
         accept(event.address, event.slot, event.dataBase64, 'notification');
         break;
+      case 'subscribed': {
+        const curve = byCurve.get(event.address);
+        if (curve === undefined || curve.snapshots > 0 || curve.initialReadsLeft === 0) break;
+        curve.initialReadsLeft -= 1;
+        readInBackground([event.address], 'initial_read');
+        break;
+      }
       case 'resubscribed': {
         const tracked = event.addresses.filter((address) => byCurve.has(address));
         if (tracked.length > 0) readInBackground(tracked, 'backfill');
@@ -272,6 +282,7 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
       refusedAtCapacity,
       subscribeFailures,
       readFailures,
+      consumerFailures,
     }),
   };
 };

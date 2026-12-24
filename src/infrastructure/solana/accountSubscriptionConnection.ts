@@ -37,6 +37,7 @@ export type AccountSubscriptionEvent =
       readonly slot: bigint;
       readonly dataBase64: string | null;
     }
+  | { readonly type: 'subscribed'; readonly address: string }
   | { readonly type: 'resubscribed'; readonly addresses: readonly string[] }
   | { readonly type: 'subscribe_failed'; readonly address: string; readonly reason: string };
 
@@ -62,8 +63,11 @@ export type AccountSubscriptionConnection = {
 type LiveSocket = {
   readonly send: (message: object) => void;
   readonly pendingSubscribes: Map<number, string>;
+  readonly pendingAddresses: Set<string>;
   readonly subscriptionIdByAddress: Map<string, number>;
   readonly addressBySubscriptionId: Map<number, string>;
+  awaitingResubscribe: Set<string> | undefined;
+  readonly resubscribed: string[];
 };
 
 export const connectWebSocket: ConnectRpcSocket = (url) => {
@@ -116,9 +120,12 @@ export const createAccountSubscriptionConnection = (
   let nextRequestId = 1;
   let bytes = 0;
 
+  // One request per account at a time, so an old reply can never be mistaken for a newer attempt.
   const sendSubscribe = (socket: LiveSocket, address: string): void => {
+    if (socket.pendingAddresses.has(address)) return;
     const id = nextRequestId++;
     socket.pendingSubscribes.set(id, address);
+    socket.pendingAddresses.add(address);
     socket.send({
       jsonrpc: '2.0',
       id,
@@ -136,24 +143,42 @@ export const createAccountSubscriptionConnection = (
     });
   };
 
+  // Reads that back up a subscription wait for these events, because a read taken before the
+  // server confirms can miss a change that lands in between.
+  const settle = (socket: LiveSocket, address: string, active: boolean): void => {
+    const awaiting = socket.awaitingResubscribe;
+    if (awaiting?.delete(address) === true) {
+      if (active) socket.resubscribed.push(address);
+      if (awaiting.size === 0) {
+        socket.awaitingResubscribe = undefined;
+        onEvent({ type: 'resubscribed', addresses: [...socket.resubscribed] });
+      }
+    } else if (active) {
+      onEvent({ type: 'subscribed', address });
+    }
+  };
+
   const handleReply = (socket: LiveSocket, id: number, message: RpcMessage): void => {
     const address = socket.pendingSubscribes.get(id);
     if (address === undefined) return;
     socket.pendingSubscribes.delete(id);
+    socket.pendingAddresses.delete(address);
     const subscriptionId = message.result;
     if (typeof subscriptionId !== 'number' || !Number.isSafeInteger(subscriptionId)) {
-      if (socket.subscriptionIdByAddress.has(address)) return;
       const reason =
         typeof message.error?.message === 'string' ? message.error.message : 'no subscription id';
       if (wanted.delete(address)) onEvent({ type: 'subscribe_failed', address, reason });
+      settle(socket, address, false);
       return;
     }
-    if (!wanted.has(address) || socket.subscriptionIdByAddress.has(address)) {
+    if (!wanted.has(address)) {
       sendUnsubscribe(socket, subscriptionId);
+      settle(socket, address, false);
       return;
     }
     socket.subscriptionIdByAddress.set(address, subscriptionId);
     socket.addressBySubscriptionId.set(subscriptionId, address);
+    settle(socket, address, true);
   };
 
   const handleNotification = (socket: LiveSocket, message: RpcMessage): void => {
@@ -187,8 +212,11 @@ export const createAccountSubscriptionConnection = (
       const current: LiveSocket = {
         send: (message) => socket.send(JSON.stringify(message)),
         pendingSubscribes: new Map(),
+        pendingAddresses: new Set(),
         subscriptionIdByAddress: new Map(),
         addressBySubscriptionId: new Map(),
+        awaitingResubscribe: undefined,
+        resubscribed: [],
       };
 
       const finish = (complete: () => void): void => {
@@ -276,13 +304,17 @@ export const createAccountSubscriptionConnection = (
             live = current;
             onOpen();
             const addresses = [...wanted];
+            current.awaitingResubscribe = new Set(addresses);
             try {
               for (const address of addresses) sendSubscribe(current, address);
             } catch (err) {
               fail('subscribe send failed', err);
               return;
             }
-            onEvent({ type: 'resubscribed', addresses });
+            if (addresses.length === 0) {
+              current.awaitingResubscribe = undefined;
+              onEvent({ type: 'resubscribed', addresses: [] });
+            }
             break;
           }
           case 'message':

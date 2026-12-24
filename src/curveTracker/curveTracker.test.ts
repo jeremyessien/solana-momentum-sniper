@@ -50,6 +50,7 @@ const setup = (
     failFetch?: boolean;
     hangFetchAfter?: number;
     throwOnceOn?: (snapshot: CurveSnapshotObserved) => boolean;
+    throwOnEndedTimes?: number;
   } = {},
 ) => {
   let nowMs = 0;
@@ -58,6 +59,7 @@ const setup = (
   const unsubscribed: string[] = [];
   const fetchCalls: string[][] = [];
   let thrown = false;
+  let endedThrowsLeft = options.throwOnEndedTimes ?? 0;
   const sweepWaiters = new Set<() => void>();
 
   const clock: Clock = {
@@ -104,13 +106,24 @@ const setup = (
         throw new Error('consumer');
       }
       events.push(event);
+      if (event.type === 'ended' && endedThrowsLeft > 0) {
+        endedThrowsLeft -= 1;
+        throw new Error('consumer');
+      }
     },
   });
 
   const controller = new AbortController();
   const running = tracker.start(controller.signal);
+  const track = async (launch: LaunchDetected): Promise<void> => {
+    const before = subscribed.length;
+    await tracker.track(launch);
+    for (const address of subscribed.slice(before)) tracker.handle({ type: 'subscribed', address });
+    await flush();
+  };
   return {
     tracker,
+    track,
     events,
     subscribed,
     unsubscribed,
@@ -161,7 +174,7 @@ describe('tracking a launch', () => {
     const harness = setup({
       accounts: () => new Map([[live.curveAddress, { slot: 100n, dataBase64: live.dataBase64 }]]),
     });
-    await harness.tracker.track(launchOf(live.mint));
+    await harness.track(launchOf(live.mint));
 
     expect(harness.subscribed).toEqual([live.curveAddress]);
     expect(harness.snapshots()).toEqual([
@@ -177,10 +190,42 @@ describe('tracking a launch', () => {
 
   test('tracking the same mint twice subscribes once', async () => {
     const harness = setup();
-    await harness.tracker.track(launchOf(fixture('standard_traded').mint));
-    await harness.tracker.track(launchOf(fixture('standard_traded').mint));
+    await harness.track(launchOf(fixture('standard_traded').mint));
+    await harness.track(launchOf(fixture('standard_traded').mint));
 
     expect(harness.subscribed).toHaveLength(1);
+    await harness.stop();
+  });
+
+  test('nothing is read until the server confirms the subscription', async () => {
+    const live = fixture('standard_traded');
+    const harness = setup({
+      accounts: () => new Map([[live.curveAddress, { slot: 100n, dataBase64: live.dataBase64 }]]),
+    });
+    await harness.tracker.track(launchOf(live.mint));
+    await flush();
+    expect(harness.fetchCalls).toHaveLength(0);
+
+    harness.tracker.handle({ type: 'subscribed', address: live.curveAddress });
+    await flush();
+
+    expect(harness.fetchCalls).toEqual([[live.curveAddress]]);
+    expect(harness.snapshots().map((s) => s.source)).toEqual(['initial_read']);
+    await harness.stop();
+  });
+
+  test('a confirmation reads nothing once a snapshot is in, or for an untracked curve', async () => {
+    const harness = setup();
+    await harness.tracker.track(launchOf(fixture('standard_untraded').mint));
+    notifyWith(harness, 'standard_untraded', 9n);
+    harness.tracker.handle({
+      type: 'subscribed',
+      address: fixture('standard_untraded').curveAddress,
+    });
+    harness.tracker.handle({ type: 'subscribed', address: 'Unknown1' });
+    await flush();
+
+    expect(harness.fetchCalls).toHaveLength(0);
     await harness.stop();
   });
 
@@ -188,7 +233,7 @@ describe('tracking a launch', () => {
     const harness = setup({
       accounts: (addresses) => new Map(addresses.map((a) => [a, { slot: 1n, dataBase64: null }])),
     });
-    await harness.tracker.track(launchOf(fixture('standard_untraded').mint));
+    await harness.track(launchOf(fixture('standard_untraded').mint));
     for (let i = 0; i < 5; i += 1) await harness.sweep();
 
     expect(harness.fetchCalls).toHaveLength(4);
@@ -200,7 +245,7 @@ describe('tracking a launch', () => {
 
   test('once a snapshot arrives, the retries stop', async () => {
     const harness = setup();
-    await harness.tracker.track(launchOf(fixture('standard_untraded').mint));
+    await harness.track(launchOf(fixture('standard_untraded').mint));
     notifyWith(harness, 'standard_untraded', 9n);
     await harness.sweep();
 
@@ -210,7 +255,7 @@ describe('tracking a launch', () => {
 
   test('a refused subscription ends tracking at once without reading', async () => {
     const harness = setup({ capacity: 0 });
-    await harness.tracker.track(launchOf(fixture('standard_traded').mint));
+    await harness.track(launchOf(fixture('standard_traded').mint));
 
     expect(harness.ended()).toEqual([
       expect.objectContaining({ mint: fixture('standard_traded').mint, reason: 'at_capacity' }),
@@ -222,7 +267,7 @@ describe('tracking a launch', () => {
 
   test('a failed read is counted, not thrown', async () => {
     const harness = setup({ failFetch: true });
-    await harness.tracker.track(launchOf(fixture('standard_traded').mint));
+    await harness.track(launchOf(fixture('standard_traded').mint));
 
     expect(harness.tracker.stats().readFailures).toBe(1);
     await harness.stop();
@@ -232,7 +277,7 @@ describe('tracking a launch', () => {
 describe('notifications', () => {
   test('each newer slot becomes a decoded snapshot', async () => {
     const harness = setup();
-    await harness.tracker.track(launchOf(fixture('mayhem_live').mint));
+    await harness.track(launchOf(fixture('mayhem_live').mint));
     notifyWith(harness, 'mayhem_live', 10n);
     notifyWith(harness, 'mayhem_live', 11n);
 
@@ -245,7 +290,7 @@ describe('notifications', () => {
 
   test('a duplicate or older slot is dropped', async () => {
     const harness = setup();
-    await harness.tracker.track(launchOf(fixture('mayhem_live').mint));
+    await harness.track(launchOf(fixture('mayhem_live').mint));
     notifyWith(harness, 'mayhem_live', 10n);
     notifyWith(harness, 'mayhem_live', 10n);
     notifyWith(harness, 'mayhem_live', 9n);
@@ -256,7 +301,7 @@ describe('notifications', () => {
 
   test('a frame that does not decode is counted and does not move the slot', async () => {
     const harness = setup();
-    await harness.tracker.track(launchOf(fixture('mayhem_live').mint));
+    await harness.track(launchOf(fixture('mayhem_live').mint));
     notifyWith(harness, 'mayhem_live', 10n, Buffer.from('not a curve').toString('base64'));
     notifyWith(harness, 'mayhem_live', 10n);
 
@@ -267,7 +312,7 @@ describe('notifications', () => {
 
   test('notifications for untracked curves or with no data are ignored', async () => {
     const harness = setup();
-    await harness.tracker.track(launchOf(fixture('mayhem_live').mint));
+    await harness.track(launchOf(fixture('mayhem_live').mint));
     notifyWith(harness, 'standard_traded', 10n);
     notifyWith(harness, 'mayhem_live', 10n, null);
 
@@ -277,7 +322,7 @@ describe('notifications', () => {
 
   test('a migrated curve is recorded, then tracking ends and unsubscribes', async () => {
     const harness = setup();
-    await harness.tracker.track(launchOf(fixture('mayhem_migrated').mint));
+    await harness.track(launchOf(fixture('mayhem_migrated').mint));
     notifyWith(harness, 'mayhem_migrated', 50n);
 
     expect(harness.snapshots()).toHaveLength(1);
@@ -290,7 +335,7 @@ describe('notifications', () => {
 
   test('a subscribe failure ends tracking for that coin', async () => {
     const harness = setup();
-    await harness.tracker.track(launchOf(fixture('mayhem_live').mint));
+    await harness.track(launchOf(fixture('mayhem_live').mint));
     harness.tracker.handle({
       type: 'subscribe_failed',
       address: fixture('mayhem_live').curveAddress,
@@ -305,7 +350,7 @@ describe('notifications', () => {
 describe('the 30-minute window', () => {
   test('a coin is kept until 30 minutes have passed, then ended and unsubscribed', async () => {
     const harness = setup();
-    await harness.tracker.track(launchOf(fixture('standard_traded').mint));
+    await harness.track(launchOf(fixture('standard_traded').mint));
     harness.advance(TRACKING_WINDOW_MS - 1);
     await harness.sweep();
     expect(harness.ended()).toHaveLength(0);
@@ -320,8 +365,8 @@ describe('the 30-minute window', () => {
 
   test('stopping ends every coin still tracked', async () => {
     const harness = setup();
-    await harness.tracker.track(launchOf(fixture('standard_traded').mint));
-    await harness.tracker.track(launchOf(fixture('mayhem_live').mint));
+    await harness.track(launchOf(fixture('standard_traded').mint));
+    await harness.track(launchOf(fixture('mayhem_live').mint));
     await harness.stop();
 
     expect(harness.ended().map((e) => e.reason)).toEqual(['stopped', 'stopped']);
@@ -335,7 +380,7 @@ describe('after a reconnect', () => {
       addressDecoder.decode(new Uint8Array(32).fill(i + 1)),
     );
     const harness = setup();
-    for (const mint of mints) await harness.tracker.track(launchOf(mint));
+    for (const mint of mints) await harness.track(launchOf(mint));
     harness.fetchCalls.length = 0;
 
     harness.tracker.handle({
@@ -359,7 +404,7 @@ describe('after a reconnect', () => {
           [live.curveAddress, { slot: reads++ === 0 ? 5n : 6n, dataBase64: live.dataBase64 }],
         ]),
     });
-    await harness.tracker.track(launchOf(live.mint));
+    await harness.track(launchOf(live.mint));
     harness.tracker.handle({ type: 'resubscribed', addresses: [live.curveAddress] });
     await flush();
 
@@ -369,6 +414,26 @@ describe('after a reconnect', () => {
 });
 
 describe('shutdown and failure paths', () => {
+  test.each([
+    ['the window ends', 'window'],
+    ['tracking stops', 'stop'],
+  ] as const)('a consumer that throws on an ended event does not stop the others when %s', async (_, how) => {
+    const harness = setup({ throwOnEndedTimes: 1 });
+    await harness.track(launchOf(fixture('standard_traded').mint));
+    await harness.track(launchOf(fixture('mayhem_live').mint));
+    if (how === 'window') {
+      harness.advance(TRACKING_WINDOW_MS);
+      await harness.sweep();
+    }
+    await harness.stop();
+
+    expect(harness.ended().map((e) => e.reason)).toEqual(
+      how === 'window' ? ['window_elapsed', 'window_elapsed'] : ['stopped', 'stopped'],
+    );
+    expect(harness.unsubscribed).toHaveLength(2);
+    expect(harness.tracker.stats()).toMatchObject({ tracking: 0, consumerFailures: 1 });
+  });
+
   test('a launch still being set up when tracking stops is never subscribed', async () => {
     const harness = setup();
     const pending = harness.tracker.track(launchOf(fixture('standard_traded').mint));
@@ -382,14 +447,14 @@ describe('shutdown and failure paths', () => {
   test('a launch after tracking stopped is ignored', async () => {
     const harness = setup();
     await harness.stop();
-    await harness.tracker.track(launchOf(fixture('standard_traded').mint));
+    await harness.track(launchOf(fixture('standard_traded').mint));
 
     expect(harness.subscribed).toEqual([]);
   });
 
   test('stopping unsubscribes every coin it ends', async () => {
     const harness = setup();
-    await harness.tracker.track(launchOf(fixture('standard_traded').mint));
+    await harness.track(launchOf(fixture('standard_traded').mint));
     await harness.stop();
 
     expect(harness.unsubscribed).toEqual([fixture('standard_traded').curveAddress]);
@@ -397,7 +462,7 @@ describe('shutdown and failure paths', () => {
 
   test('a subscribe failure unsubscribes and is counted', async () => {
     const harness = setup();
-    await harness.tracker.track(launchOf(fixture('mayhem_live').mint));
+    await harness.track(launchOf(fixture('mayhem_live').mint));
     harness.tracker.handle({
       type: 'subscribe_failed',
       address: fixture('mayhem_live').curveAddress,
@@ -415,7 +480,7 @@ describe('shutdown and failure paths', () => {
       accounts: () =>
         new Map([[migrated.curveAddress, { slot: 7n, dataBase64: migrated.dataBase64 }]]),
     });
-    await harness.tracker.track(launchOf(migrated.mint));
+    await harness.track(launchOf(migrated.mint));
 
     expect(harness.ended()).toEqual([
       expect.objectContaining({ reason: 'migrated', snapshots: 1 }),
@@ -428,7 +493,7 @@ describe('shutdown and failure paths', () => {
     const harness = setup({
       accounts: () => new Map([[live.curveAddress, { slot: 9n, dataBase64: live.dataBase64 }]]),
     });
-    await harness.tracker.track(launchOf(live.mint));
+    await harness.track(launchOf(live.mint));
     notifyWith(harness, 'standard_traded', 20n);
     harness.tracker.handle({ type: 'resubscribed', addresses: [live.curveAddress] });
     await flush();
@@ -442,7 +507,7 @@ describe('shutdown and failure paths', () => {
 
   test('a failed read still uses up one of the retries', async () => {
     const harness = setup({ failFetch: true });
-    await harness.tracker.track(launchOf(fixture('standard_untraded').mint));
+    await harness.track(launchOf(fixture('standard_untraded').mint));
     for (let i = 0; i < 5; i += 1) await harness.sweep();
 
     expect(harness.fetchCalls).toHaveLength(4);
@@ -452,7 +517,7 @@ describe('shutdown and failure paths', () => {
 
   test('a read that never returns does not stop later sweeps from ending coins', async () => {
     const harness = setup({ hangFetchAfter: 1 });
-    await harness.tracker.track(launchOf(fixture('standard_untraded').mint));
+    await harness.track(launchOf(fixture('standard_untraded').mint));
     await harness.sweep();
     harness.advance(TRACKING_WINDOW_MS);
     await harness.sweep();
@@ -472,8 +537,8 @@ describe('shutdown and failure paths', () => {
         return new Map(addresses.map((a) => [a, { slot, dataBase64: one.dataBase64 }]));
       },
     });
-    await harness.tracker.track(launchOf(one.mint));
-    await harness.tracker.track(launchOf(two.mint));
+    await harness.track(launchOf(one.mint));
+    await harness.track(launchOf(two.mint));
     harness.tracker.handle({
       type: 'resubscribed',
       addresses: [one.curveAddress, two.curveAddress],
@@ -488,7 +553,7 @@ describe('shutdown and failure paths', () => {
 
   test('a migrated curve still ends tracking when the consumer throws on its snapshot', async () => {
     const harness = setup({ throwOnceOn: () => true });
-    await harness.tracker.track(launchOf(fixture('mayhem_migrated').mint));
+    await harness.track(launchOf(fixture('mayhem_migrated').mint));
     expect(() => notifyWith(harness, 'mayhem_migrated', 50n)).toThrow('consumer');
 
     expect(harness.ended()).toEqual([expect.objectContaining({ reason: 'migrated' })]);
