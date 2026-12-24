@@ -92,6 +92,8 @@ const snapshots: CurveSnapshotObserved[] = [];
 const snapshotAtMs: number[] = [];
 const ended: CurveTrackingEnded[] = [];
 const endedAtMs = new Map<string, number>();
+const reconfirmedAtMs = new Map<string, number>();
+const RECONFIRM_GRACE_MS = 30_000;
 const launches = new Set<string>();
 const launchedAtMs = new Map<string, number>();
 const rawFrameByMint = new Map<string, string>();
@@ -168,6 +170,14 @@ const tracker = createCurveTracker({
 onAccountEvent = (event) => {
   if (event.type === 'resubscribed') {
     resubscribes.push({ atMs: elapsedMs(), addresses: event.addresses });
+  }
+  // Recorded before the tracker sees it, so the read this confirmation queues starts at or after it.
+  if (
+    event.type === 'subscribed' &&
+    droppedAtMs !== undefined &&
+    !reconfirmedAtMs.has(event.address)
+  ) {
+    reconfirmedAtMs.set(event.address, elapsedMs());
   }
   tracker.handle(event);
 };
@@ -277,14 +287,19 @@ const resumedAcrossDrop = new Set(
     .map((s) => s.mint),
 );
 const backfilledAfterDrop = snapshots.filter((s, i) => s.source === 'backfill' && after(i)).length;
-const readAfterReconnect = new Set(
-  completedReads
-    .filter((r) => r.source === 'backfill' && r.startedAtMs >= reconnectAtMs)
-    .flatMap((r) => r.addresses),
+// A catch-up read only covers the gap if it started once the coin's new subscription was live.
+// Its source doesn't matter: a coin with no snapshot yet is read as initial_read.
+const notReconfirmed = trackedAcrossDrop.filter(
+  (mint) =>
+    !reconfirmedAtMs.has(curveByMint.get(mint) ?? '') &&
+    (endedAtMs.get(mint) ?? Number.POSITIVE_INFINITY) > reconnectAtMs + RECONFIRM_GRACE_MS,
 );
-const backfillReadMissing = trackedAcrossDrop.filter(
-  (mint) => !readAfterReconnect.has(curveByMint.get(mint) ?? ''),
-);
+const backfillReadMissing = trackedAcrossDrop.filter((mint) => {
+  const curve = curveByMint.get(mint) ?? '';
+  const confirmedAt = reconfirmedAtMs.get(curve);
+  if (confirmedAt === undefined) return false;
+  return !completedReads.some((r) => r.startedAtMs >= confirmedAt && r.addresses.includes(curve));
+});
 const slotOrderBreaks = [...byMint.values()].filter((list) =>
   list.some((s, i) => i > 0 && s.slot <= (list[i - 1]?.slot ?? -1n)),
 ).length;
@@ -322,6 +337,7 @@ const checks = {
     trackedAcrossDrop.every((mint) => reconnect.addresses.includes(curveByMint.get(mint) ?? '')),
   reconnectGapLogged: restoredLogs.some((entry) => typeof entry.gapMs === 'number'),
   notificationsResumedForCoinsTrackedAcrossDrop: resumedAcrossDrop.size > 0,
+  reconnectConfirmedTrackedCoins: notReconfirmed.length === 0,
   backfillReadCoveredTrackedCoins: trackedAcrossDrop.length > 0 && backfillReadMissing.length === 0,
   windowEndedSomeCoins: (endReasons['window_elapsed'] ?? 0) > 0,
   ...(lateCurves.length > 0 && {
@@ -383,6 +399,10 @@ console.log(
       trackedAcrossDrop: trackedAcrossDrop.length,
       resumedAcrossDrop: resumedAcrossDrop.size,
       backfilledAfterDrop,
+      reconfirmedAcrossDrop: trackedAcrossDrop.filter((mint) =>
+        reconfirmedAtMs.has(curveByMint.get(mint) ?? ''),
+      ).length,
+      notReconfirmed: notReconfirmed.length,
       backfillReadMissing: backfillReadMissing.length,
       bytesReceived: bytes,
       bytesPerMinute: Math.round(bytes / (measuredMs / 60_000)),
