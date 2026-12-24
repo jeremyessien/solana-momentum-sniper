@@ -476,6 +476,25 @@ describe('launches', () => {
     expect(h.launchRow(f.mint)).toMatchObject({ curve_class: 'mayhem' });
   });
 
+  test('if the commit itself fails, the description is retried with the batch', () => {
+    const h = started();
+    const f = h.tracked('mayhem_live');
+    // A deferred foreign key is only checked at COMMIT, after every statement has run.
+    h.db.exec(`
+      CREATE TABLE commit_parent (id INTEGER PRIMARY KEY);
+      CREATE TABLE commit_child (parent_id INTEGER REFERENCES commit_parent (id) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TRIGGER fail_at_commit AFTER INSERT ON curve_snapshots BEGIN INSERT INTO commit_child VALUES (1); END;
+    `);
+    h.store.recordSnapshot(snapshotOf(f, 1n));
+    h.store.flush();
+    expect(h.launchRow(f.mint)).toMatchObject({ curve_class: null });
+
+    h.db.exec('DROP TRIGGER fail_at_commit');
+    h.store.flush();
+
+    expect(h.launchRow(f.mint)).toMatchObject({ curve_class: 'mayhem' });
+  });
+
   test('a launch is described once, not on every batch', () => {
     const h = started();
     const f = h.tracked('standard_traded');

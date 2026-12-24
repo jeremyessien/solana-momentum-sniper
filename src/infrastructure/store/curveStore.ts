@@ -104,36 +104,37 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
      WHERE session_id = ? AND feed = ? AND restored_at_ms IS NULL
   `);
 
-  const writeBatch = db.transaction((batch: readonly Pending[]): number => {
-    const describedNow = new Set<Launch>();
-    let inserted = 0;
-    for (const { launch, snapshot } of batch) {
-      const { state } = snapshot;
-      if (!launch.described && !describedNow.has(launch)) {
-        describedNow.add(launch);
-        describeCurve.run(
-          snapshot.curveAddress,
-          classifyBondingCurve(state),
-          state.quoteMint,
+  const writeBatch = db.transaction(
+    (batch: readonly Pending[]): { inserted: number; describedNow: ReadonlySet<Launch> } => {
+      const describedNow = new Set<Launch>();
+      let inserted = 0;
+      for (const { launch, snapshot } of batch) {
+        const { state } = snapshot;
+        if (!launch.described && !describedNow.has(launch)) {
+          describedNow.add(launch);
+          describeCurve.run(
+            snapshot.curveAddress,
+            classifyBondingCurve(state),
+            state.quoteMint,
+            launch.id,
+          );
+        }
+        inserted += insertSnapshot.run(
           launch.id,
-        );
+          snapshot.slot,
+          snapshot.observedAt.getTime(),
+          snapshot.source,
+          state.virtualTokenReserves,
+          state.virtualQuoteReserves,
+          state.realTokenReserves,
+          state.realQuoteReserves,
+          state.tokenTotalSupply,
+          state.complete ? 1 : 0,
+        ).changes;
       }
-      inserted += insertSnapshot.run(
-        launch.id,
-        snapshot.slot,
-        snapshot.observedAt.getTime(),
-        snapshot.source,
-        state.virtualTokenReserves,
-        state.virtualQuoteReserves,
-        state.realTokenReserves,
-        state.realQuoteReserves,
-        state.tokenTotalSupply,
-        state.complete ? 1 : 0,
-      ).changes;
-    }
-    for (const launch of describedNow) launch.described = true;
-    return inserted;
-  });
+      return { inserted, describedNow };
+    },
+  );
 
   let sessionId: bigint | undefined;
   const launches = new Map<string, Launch>();
@@ -152,7 +153,10 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
     if (buffer.length === 0) return;
     const batch = buffer;
     try {
-      snapshotsWritten += writeBatch(batch);
+      // Marked only once the transaction has committed: a failed COMMIT rolls the description back too.
+      const { inserted, describedNow } = writeBatch(batch);
+      for (const launch of describedNow) launch.described = true;
+      snapshotsWritten += inserted;
       buffer = [];
       failedAttempts = 0;
     } catch (err) {
