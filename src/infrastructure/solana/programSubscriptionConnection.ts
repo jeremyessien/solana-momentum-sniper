@@ -30,45 +30,45 @@ export type RpcSocket = {
 
 export type ConnectRpcSocket = (url: string) => RpcSocket;
 
-export type AccountSubscriptionEvent =
+export type ProgramSubscriptionEvent =
   | {
       readonly type: 'notification';
-      readonly address: string;
+      readonly key: bigint;
+      readonly account: string;
       readonly slot: bigint;
       readonly dataBase64: string | null;
     }
-  | { readonly type: 'subscribed'; readonly address: string }
-  | { readonly type: 'resubscribed'; readonly addresses: readonly string[] }
-  | { readonly type: 'subscribe_failed'; readonly address: string; readonly reason: string };
+  | { readonly type: 'subscribed'; readonly key: bigint }
+  | { readonly type: 'resubscribed'; readonly keys: readonly bigint[] }
+  | { readonly type: 'subscribe_failed'; readonly key: bigint; readonly reason: string };
 
-export type SubscribeOutcome = 'subscribed' | 'already_subscribed' | 'at_capacity';
-
-export type AccountSubscriptionConnectionConfig = {
+export type ProgramSubscriptionConnectionConfig = {
   readonly clock: Clock;
   readonly logger: Logger;
   readonly url: string;
-  readonly maxSubscriptions: number;
-  readonly onEvent: (event: AccountSubscriptionEvent) => void;
+  // The programSubscribe params for each key, so the connection doesn't know what a key means.
+  readonly paramsFor: (key: bigint) => readonly unknown[];
+  readonly onEvent: (event: ProgramSubscriptionEvent) => void;
   readonly onDropped?: (at: Date) => void;
   readonly onRestored?: (at: Date) => void;
   readonly connect?: ConnectRpcSocket;
 };
 
-export type AccountSubscriptionConnection = {
+export type ProgramSubscriptionConnection = {
   readonly start: (signal: AbortSignal) => Promise<void>;
-  readonly subscribe: (address: string) => SubscribeOutcome;
-  readonly unsubscribe: (address: string) => void;
+  readonly subscribe: (key: bigint) => void;
+  readonly unsubscribe: (key: bigint) => void;
   readonly bytesReceived: () => number;
-  readonly subscribedCount: () => number;
+  readonly subscribed: () => readonly bigint[];
 };
 
 type LiveSocket = {
   readonly send: (message: object) => void;
-  readonly pendingSubscribes: Map<number, string>;
-  readonly pendingAddresses: Set<string>;
-  readonly unsubscribedWhilePending: Set<string>;
-  readonly subscriptionIdByAddress: Map<string, number>;
-  readonly addressBySubscriptionId: Map<number, string>;
+  readonly pendingSubscribes: Map<number, bigint>;
+  readonly pendingKeys: Set<bigint>;
+  readonly unsubscribedWhilePending: Set<bigint>;
+  readonly subscriptionIdByKey: Map<bigint, number>;
+  readonly keyBySubscriptionId: Map<number, bigint>;
 };
 
 export const connectWebSocket: ConnectRpcSocket = (url) => {
@@ -101,7 +101,10 @@ type RpcMessage = {
     readonly subscription?: unknown;
     readonly result?: {
       readonly context?: { readonly slot?: unknown };
-      readonly value?: { readonly data?: unknown } | null;
+      readonly value?: {
+        readonly pubkey?: unknown;
+        readonly account?: { readonly data?: unknown } | null;
+      } | null;
     };
   };
 };
@@ -111,32 +114,27 @@ const dataOf = (value: { readonly data?: unknown } | null | undefined): string |
   return Array.isArray(data) && typeof data[0] === 'string' ? data[0] : null;
 };
 
-export const createAccountSubscriptionConnection = (
-  config: AccountSubscriptionConnectionConfig,
-): AccountSubscriptionConnection => {
-  const { clock, logger, url, maxSubscriptions, onEvent } = config;
+export const createProgramSubscriptionConnection = (
+  config: ProgramSubscriptionConnectionConfig,
+): ProgramSubscriptionConnection => {
+  const { clock, logger, url, paramsFor, onEvent } = config;
   const connect = config.connect ?? connectWebSocket;
-  const wanted = new Set<string>();
+  const wanted = new Set<bigint>();
   let live: LiveSocket | undefined;
   let nextRequestId = 1;
   let bytes = 0;
 
-  // One request per account at a time, so an old reply can never be mistaken for a newer attempt.
-  const sendSubscribe = (socket: LiveSocket, address: string): void => {
-    if (socket.pendingAddresses.has(address)) return;
+  // One request per key at a time, so an old reply can never be mistaken for a newer attempt.
+  const sendSubscribe = (socket: LiveSocket, key: bigint): void => {
+    if (socket.pendingKeys.has(key)) return;
     const id = nextRequestId++;
-    socket.pendingSubscribes.set(id, address);
-    socket.pendingAddresses.add(address);
+    socket.pendingSubscribes.set(id, key);
+    socket.pendingKeys.add(key);
     try {
-      socket.send({
-        jsonrpc: '2.0',
-        id,
-        method: 'accountSubscribe',
-        params: [address, { encoding: 'base64', commitment: 'confirmed' }],
-      });
+      socket.send({ jsonrpc: '2.0', id, method: 'programSubscribe', params: paramsFor(key) });
     } catch (err) {
       socket.pendingSubscribes.delete(id);
-      socket.pendingAddresses.delete(address);
+      socket.pendingKeys.delete(key);
       throw err;
     }
   };
@@ -145,54 +143,57 @@ export const createAccountSubscriptionConnection = (
     socket.send({
       jsonrpc: '2.0',
       id: nextRequestId++,
-      method: 'accountUnsubscribe',
+      method: 'programUnsubscribe',
       params: [subscriptionId],
     });
   };
 
   const handleReply = (socket: LiveSocket, id: number, message: RpcMessage): void => {
-    const address = socket.pendingSubscribes.get(id);
-    if (address === undefined) return;
+    const key = socket.pendingSubscribes.get(id);
+    if (key === undefined) return;
     socket.pendingSubscribes.delete(id);
-    socket.pendingAddresses.delete(address);
-    const renewed = socket.unsubscribedWhilePending.delete(address) && wanted.has(address);
+    socket.pendingKeys.delete(key);
+    const renewed = socket.unsubscribedWhilePending.delete(key) && wanted.has(key);
     const subscriptionId = message.result;
     if (typeof subscriptionId !== 'number' || !Number.isSafeInteger(subscriptionId)) {
       if (renewed) {
-        sendSubscribe(socket, address);
+        sendSubscribe(socket, key);
         return;
       }
       const reason =
         typeof message.error?.message === 'string' ? message.error.message : 'no subscription id';
-      if (wanted.delete(address)) onEvent({ type: 'subscribe_failed', address, reason });
+      if (wanted.delete(key)) onEvent({ type: 'subscribe_failed', key, reason });
       return;
     }
-    if (!wanted.has(address)) {
+    if (!wanted.has(key)) {
       sendUnsubscribe(socket, subscriptionId);
       return;
     }
-    socket.subscriptionIdByAddress.set(address, subscriptionId);
-    socket.addressBySubscriptionId.set(subscriptionId, address);
-    // Reads that back up a subscription wait for this, because a read taken before the server
-    // confirms can miss a change that lands in between.
-    onEvent({ type: 'subscribed', address });
+    socket.subscriptionIdByKey.set(key, subscriptionId);
+    socket.keyBySubscriptionId.set(subscriptionId, key);
+    onEvent({ type: 'subscribed', key });
   };
 
   const handleNotification = (socket: LiveSocket, message: RpcMessage): void => {
     const subscriptionId = message.params?.subscription;
     if (typeof subscriptionId !== 'number') return;
-    const address = socket.addressBySubscriptionId.get(subscriptionId);
-    if (address === undefined) return;
+    const key = socket.keyBySubscriptionId.get(subscriptionId);
+    if (key === undefined) return;
     const slot = message.params?.result?.context?.slot;
-    if (typeof slot !== 'number' || !Number.isSafeInteger(slot)) {
-      logger.warn({ address }, 'account notification without a usable slot; dropped');
+    const account = message.params?.result?.value?.pubkey;
+    if (typeof slot !== 'number' || !Number.isSafeInteger(slot) || typeof account !== 'string') {
+      logger.warn(
+        { key: key.toString() },
+        'program notification without a usable slot or account; dropped',
+      );
       return;
     }
     onEvent({
       type: 'notification',
-      address,
+      key,
+      account,
       slot: BigInt(slot),
-      dataBase64: dataOf(message.params?.result?.value),
+      dataBase64: dataOf(message.params?.result?.value?.account),
     });
   };
 
@@ -209,10 +210,10 @@ export const createAccountSubscriptionConnection = (
       const current: LiveSocket = {
         send: (message) => socket.send(JSON.stringify(message)),
         pendingSubscribes: new Map(),
-        pendingAddresses: new Set(),
+        pendingKeys: new Set(),
         unsubscribedWhilePending: new Set(),
-        subscriptionIdByAddress: new Map(),
-        addressBySubscriptionId: new Map(),
+        subscriptionIdByKey: new Map(),
+        keyBySubscriptionId: new Map(),
       };
 
       const finish = (complete: () => void): void => {
@@ -235,7 +236,7 @@ export const createAccountSubscriptionConnection = (
         current.send({
           jsonrpc: '2.0',
           id,
-          method: 'accountUnsubscribe',
+          method: 'programUnsubscribe',
           params: HEARTBEAT_PARAMS,
         });
       };
@@ -280,7 +281,7 @@ export const createAccountSubscriptionConnection = (
           return;
         }
         if (message === null || typeof message !== 'object') return;
-        if (message.method === 'accountNotification') {
+        if (message.method === 'programNotification') {
           handleNotification(current, message);
           return;
         }
@@ -299,21 +300,21 @@ export const createAccountSubscriptionConnection = (
             lastHeartbeatSentMs = openedAtMs;
             live = current;
             onOpen();
-            const addresses = [...wanted];
+            const keys = [...wanted];
             try {
-              for (const address of addresses) sendSubscribe(current, address);
+              for (const key of keys) sendSubscribe(current, key);
             } catch (err) {
               fail('subscribe send failed', err);
               return;
             }
-            onEvent({ type: 'resubscribed', addresses });
+            onEvent({ type: 'resubscribed', keys });
             break;
           }
           case 'message':
             try {
               handleMessage(event.data);
             } catch (err) {
-              logger.error({ err }, 'account subscription handler threw; frame dropped');
+              logger.error({ err }, 'program subscription handler threw; frame dropped');
             }
             break;
           case 'close':
@@ -377,7 +378,7 @@ export const createAccountSubscriptionConnection = (
 
   return {
     start: async (signal) => {
-      if (running) throw new Error('account subscription connection already started');
+      if (running) throw new Error('program subscription connection already started');
       running = true;
       try {
         await reconnectUntilAborted(signal);
@@ -385,35 +386,36 @@ export const createAccountSubscriptionConnection = (
         running = false;
       }
     },
-    subscribe: (address) => {
-      if (wanted.has(address)) return 'already_subscribed';
-      if (wanted.size >= maxSubscriptions) return 'at_capacity';
-      wanted.add(address);
+    subscribe: (key) => {
+      if (wanted.has(key)) return;
+      wanted.add(key);
       if (live !== undefined) {
         try {
-          sendSubscribe(live, address);
+          sendSubscribe(live, key);
         } catch (err) {
-          logger.warn({ err, address }, 'subscribe send failed; will retry on reconnect');
+          logger.warn(
+            { err, key: key.toString() },
+            'subscribe send failed; will retry on reconnect',
+          );
         }
       }
-      return 'subscribed';
     },
-    unsubscribe: (address) => {
-      if (!wanted.delete(address)) return;
+    unsubscribe: (key) => {
+      if (!wanted.delete(key)) return;
       const socket = live;
       if (socket === undefined) return;
-      if (socket.pendingAddresses.has(address)) socket.unsubscribedWhilePending.add(address);
-      const subscriptionId = socket.subscriptionIdByAddress.get(address);
+      if (socket.pendingKeys.has(key)) socket.unsubscribedWhilePending.add(key);
+      const subscriptionId = socket.subscriptionIdByKey.get(key);
       if (subscriptionId === undefined) return;
-      socket.subscriptionIdByAddress.delete(address);
-      socket.addressBySubscriptionId.delete(subscriptionId);
+      socket.subscriptionIdByKey.delete(key);
+      socket.keyBySubscriptionId.delete(subscriptionId);
       try {
         sendUnsubscribe(socket, subscriptionId);
       } catch (err) {
-        logger.warn({ err, address }, 'unsubscribe send failed');
+        logger.warn({ err, key: key.toString() }, 'unsubscribe send failed');
       }
     },
     bytesReceived: () => bytes,
-    subscribedCount: () => wanted.size,
+    subscribed: () => [...wanted],
   };
 };

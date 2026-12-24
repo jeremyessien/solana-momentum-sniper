@@ -4,7 +4,7 @@ import { dirname } from 'node:path';
 import { createSystemClock } from './infrastructure/clock/clock.js';
 import { loadConfig } from './infrastructure/config/configLoader.js';
 import { createLogger, type Logger } from './infrastructure/logger/logger.js';
-import { createFetchAccounts } from './infrastructure/solana/fetchAccounts.js';
+import { createFetchAccounts, createFetchSlot } from './infrastructure/solana/fetchAccounts.js';
 import { heliusEndpoints, redactApiKey } from './infrastructure/solana/heliusEndpoints.js';
 import { openDatabase } from './infrastructure/store/openDatabase.js';
 import { acquireProcessLock, type ProcessLock } from './infrastructure/store/processLock.js';
@@ -125,7 +125,8 @@ const main = async (): Promise<number> => {
         db,
         rpcWsUrl: endpoints.ws,
         fetchAccounts: createFetchAccounts(endpoints.http),
-        createInternalId: randomUUID,
+        fetchSlot: createFetchSlot(endpoints.http),
+        createInternalId: () => randomUUID(),
         notify: (text) => void sendWithin(escapeHtml(text), TELEGRAM_SEND_TIMEOUT_MS),
         signal: controller.signal,
       });

@@ -14,18 +14,19 @@ const MONTH_MS = 30 * 24 * 60 * 60_000;
 export type Observation = {
   readonly nowMs: number;
   readonly startedAtMs: number;
-  readonly lastLaunchAtMs: number | undefined;
+  // Only launches seen in their creation slot: if the creation slot moved or changed meaning, every
+  // launch would turn up late or not at all, and this would go quiet.
+  readonly lastCreatedLaunchAtMs: number | undefined;
   readonly lastNotificationAtMs: number | undefined;
-  readonly tracking: number;
+  readonly blocks: number;
   readonly heliusDownSinceMs: number | undefined;
-  readonly pumpPortalDownSinceMs: number | undefined;
   readonly heliusBytes: number;
   readonly heliusCalls: number;
   readonly dataErrors: number;
-  readonly trackingFailures: number;
+  readonly refusedSubscriptions: number;
 };
 
-type AlarmName = 'no_launches' | 'no_notifications' | 'helius_down' | 'pumpportal_down' | 'budget';
+type AlarmName = 'no_launches' | 'no_notifications' | 'helius_down' | 'budget';
 
 type AlarmState = { readonly on: boolean; readonly fineSinceMs: number | undefined };
 
@@ -37,7 +38,7 @@ export type WatchdogState = {
   readonly notificationWatch: Watch;
   readonly usageSamples: readonly { readonly atMs: number; readonly credits: number }[];
   readonly dataErrors: Reported;
-  readonly trackingFailures: Reported;
+  readonly refusedSubscriptions: Reported;
 };
 
 type Reported = { readonly count: number; readonly atMs: number | undefined };
@@ -50,14 +51,13 @@ export const initialWatchdogState: WatchdogState = {
     no_launches: OFF,
     no_notifications: OFF,
     helius_down: OFF,
-    pumpportal_down: OFF,
     budget: OFF,
   },
   launchWatch: WATCHING,
   notificationWatch: WATCHING,
   usageSamples: [],
   dataErrors: { count: 0, atMs: undefined },
-  trackingFailures: { count: 0, atMs: undefined },
+  refusedSubscriptions: { count: 0, atMs: undefined },
 };
 
 export const heliusCredits = (bytes: number, calls: number): number =>
@@ -78,7 +78,7 @@ type Check = {
   readonly cleared: string;
 };
 
-// While a check can't be judged (its feed is down, nothing is tracked) the quiet time restarts
+// While a check can't be judged (Helius is down, no block is subscribed) the quiet time restarts
 // once it can be judged again, so an outage doesn't count as silence.
 const nextWatch = (previous: Watch, suppressed: boolean, nowMs: number): Watch => {
   if (suppressed) return { sinceMs: undefined, suppressed: true };
@@ -127,29 +127,29 @@ export const evaluateWatchdog = (
       ? projectedFreeTierShare((credits - oldest.credits) / windowMs)
       : undefined;
 
-  const launchWatch = nextWatch(state.launchWatch, o.pumpPortalDownSinceMs !== undefined, o.nowMs);
-  const notificationWatch = nextWatch(
-    state.notificationWatch,
-    o.heliusDownSinceMs !== undefined || o.tracking === 0,
-    o.nowMs,
-  );
+  const blind = o.heliusDownSinceMs !== undefined || o.blocks === 0;
+  const launchWatch = nextWatch(state.launchWatch, blind, o.nowMs);
+  const notificationWatch = nextWatch(state.notificationWatch, blind, o.nowMs);
   const quietFor = (lastAtMs: number | undefined, watch: Watch): number =>
     o.nowMs - Math.max(lastAtMs ?? o.startedAtMs, watch.sinceMs ?? o.startedAtMs);
   const recent = (lastAtMs: number | undefined, withinMs: number): boolean =>
     lastAtMs !== undefined && o.nowMs - lastAtMs < withinMs;
   const downFor = (sinceMs: number | undefined): number =>
     sinceMs === undefined ? 0 : o.nowMs - sinceMs;
-  const launchQuietMs = quietFor(o.lastLaunchAtMs, launchWatch);
+  const launchQuietMs = quietFor(o.lastCreatedLaunchAtMs, launchWatch);
   const notificationQuietMs = quietFor(o.lastNotificationAtMs, notificationWatch);
 
   const checks: Record<AlarmName, Check> = {
     no_launches: {
       status: launchWatch.suppressed
         ? 'unsure'
-        : statusOf(launchQuietMs >= NO_LAUNCHES_MS, recent(o.lastLaunchAtMs, NO_LAUNCHES_MS)),
+        : statusOf(
+            launchQuietMs >= NO_LAUNCHES_MS,
+            recent(o.lastCreatedLaunchAtMs, NO_LAUNCHES_MS),
+          ),
       clearAfterMs: 0,
-      raised: () => `no launches from PumpPortal for ${minutes(launchQuietMs)} min`,
-      cleared: 'launches are coming in again',
+      raised: () => `no new curve seen in its creation slot for ${minutes(launchQuietMs)} min`,
+      cleared: 'new curves are coming in again',
     },
     no_notifications: {
       status: notificationWatch.suppressed
@@ -160,7 +160,7 @@ export const evaluateWatchdog = (
           ),
       clearAfterMs: 0,
       raised: () =>
-        `tracking ${o.tracking} curves but no Helius update for ${minutes(notificationQuietMs)} min`,
+        `${o.blocks} creation blocks subscribed but no Helius update for ${minutes(notificationQuietMs)} min`,
       cleared: 'Helius curve updates are coming in again',
     },
     helius_down: {
@@ -171,16 +171,6 @@ export const evaluateWatchdog = (
       clearAfterMs: FEED_DOWN_MS,
       raised: () => `Helius connection down for ${minutes(downFor(o.heliusDownSinceMs))} min`,
       cleared: 'Helius connection is back',
-    },
-    pumpportal_down: {
-      status: statusOf(
-        downFor(o.pumpPortalDownSinceMs) >= FEED_DOWN_MS,
-        o.pumpPortalDownSinceMs === undefined,
-      ),
-      clearAfterMs: FEED_DOWN_MS,
-      raised: () =>
-        `PumpPortal connection down for ${minutes(downFor(o.pumpPortalDownSinceMs))} min`,
-      cleared: 'PumpPortal connection is back',
     },
     budget: {
       status: share === undefined ? 'unsure' : statusOf(share > BUDGET_ALARM_SHARE, true),
@@ -219,12 +209,12 @@ export const evaluateWatchdog = (
     (added) => `${added} new decode failures or invariant violations (check the logs)`,
     messages,
   );
-  // A curve that can't be tracked is ended at once, so it never shows up as a quiet tracked curve.
-  const trackingFailures = reportGrowth(
-    state.trackingFailures,
-    o.trackingFailures,
+  // A refused block is retried, and is never quiet in the meantime, so only this catches it.
+  const refusedSubscriptions = reportGrowth(
+    state.refusedSubscriptions,
+    o.refusedSubscriptions,
     o.nowMs,
-    (added) => `Helius refused to track ${added} more coins (check the logs)`,
+    (added) => `Helius refused ${added} more creation block subscriptions (check the logs)`,
     messages,
   );
 
@@ -235,7 +225,7 @@ export const evaluateWatchdog = (
       notificationWatch,
       usageSamples,
       dataErrors,
-      trackingFailures,
+      refusedSubscriptions,
     },
     messages,
   };

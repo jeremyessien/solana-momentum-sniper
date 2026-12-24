@@ -56,9 +56,71 @@ describe('openDatabase', () => {
 
     const upgraded = openDatabase({ path, logger });
 
-    expect(upgraded.pragma('user_version', { simple: true })).toBe(2n);
+    expect(upgraded.pragma('user_version', { simple: true })).toBe(3n);
     expect(upgraded.prepare('SELECT count(*) AS n FROM lifecycle_events').get()).toEqual({ n: 1n });
     expect(upgraded.prepare('SELECT count(*) AS n FROM curve_snapshots').get()).toEqual({ n: 0n });
+    upgraded.close();
+  });
+
+  test('a v2 database keeps every launch and snapshot, marked as found by PumpPortal', () => {
+    const path = freshPath();
+    const v2Only = join(dirname(path), 'v2-migrations');
+    mkdirSync(v2Only);
+    for (const file of ['0001_initial.sql', '0002_curve_observer.sql']) {
+      copyFileSync(
+        join(dirname(fileURLToPath(import.meta.url)), 'migrations', file),
+        join(v2Only, file),
+      );
+    }
+    const v2 = openDatabase({ path, logger, migrationsDir: v2Only });
+    v2.exec(`
+      INSERT INTO sessions (id, started_at_ms) VALUES (1, 0);
+      INSERT INTO launches (id, mint, internal_id, creator_wallet, detected_at_ms, session_id,
+                            curve_address, curve_class, quote_mint, ended_at_ms, end_reason)
+        VALUES (7, 'MINT_A', 'a', 'w', 10, 1, 'CURVE_A', 'standard', 'Q', 20, 'window_elapsed');
+      -- Not yet described: the old code only learnt the curve at the first snapshot.
+      INSERT INTO launches (id, mint, internal_id, creator_wallet, detected_at_ms, session_id)
+        VALUES (8, 'MINT_B', 'b', 'w', 11, 1);
+      INSERT INTO curve_snapshots (launch_id, slot, observed_at_ms, source, virtual_token_reserves,
+        virtual_quote_reserves, real_token_reserves, real_quote_reserves, token_total_supply, complete)
+        VALUES (7, 5, 10, 'initial_read', 1, 2, 3, 4, 5, 0);
+    `);
+    v2.close();
+
+    const upgraded = openDatabase({ path, logger });
+
+    expect(upgraded.pragma('user_version', { simple: true })).toBe(3n);
+    expect(upgraded.pragma('foreign_keys', { simple: true })).toBe(1n);
+    expect(
+      upgraded
+        .prepare(
+          'SELECT id, mint, curve_address, detection, creation_slot, end_reason FROM launches ORDER BY id',
+        )
+        .all(),
+    ).toEqual([
+      {
+        id: 7n,
+        mint: 'MINT_A',
+        curve_address: 'CURVE_A',
+        detection: 'pumpportal',
+        creation_slot: null,
+        end_reason: 'window_elapsed',
+      },
+      {
+        id: 8n,
+        mint: 'MINT_B',
+        curve_address: null,
+        detection: 'pumpportal',
+        creation_slot: null,
+        end_reason: null,
+      },
+    ]);
+    expect(
+      upgraded
+        .prepare('SELECT l.mint FROM curve_snapshots s JOIN launches l ON l.id = s.launch_id')
+        .all(),
+    ).toEqual([{ mint: 'MINT_A' }]);
+    expect(upgraded.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     upgraded.close();
   });
 

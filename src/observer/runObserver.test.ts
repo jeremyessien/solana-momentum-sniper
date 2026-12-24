@@ -1,26 +1,28 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { zstdCompressSync } from 'node:zlib';
 import type Database from 'better-sqlite3';
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, describe, expect, test } from 'vitest';
+import {
+  BLOCKS_AHEAD,
+  BLOCKS_BEHIND,
+  creationBlockSubscription,
+} from '../curveTracker/creationBlocks.js';
+import { CURVE_SLICE } from '../curveTracker/curveAccount.js';
 import type { FetchedAccount } from '../curveTracker/curveTracker.js';
 import { PUMP_GLOBAL_ADDRESS } from '../curveTracker/decodePumpGlobal.js';
 import type { Clock } from '../infrastructure/clock/clock.js';
 import { createLogger } from '../infrastructure/logger/logger.js';
 import type {
-  ConnectPumpPortal,
-  PumpPortalListener,
-} from '../infrastructure/pumpportal/pumpPortalConnection.js';
-import type {
   ConnectRpcSocket,
   RpcSocketListener,
-} from '../infrastructure/solana/accountSubscriptionConnection.js';
+} from '../infrastructure/solana/programSubscriptionConnection.js';
 import { openDatabase } from '../infrastructure/store/openDatabase.js';
 import {
   GLOBAL_READ_ATTEMPTS,
   GLOBAL_RETRY_DELAY_MS,
   type ObserverOutcome,
-  PUMPPORTAL_SUBSCRIPTIONS,
   runObserver,
   WATCHDOG_INTERVAL_MS,
 } from './runObserver.js';
@@ -29,57 +31,36 @@ const FIXTURES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../
 const readFixture = <T>(name: string): T =>
   JSON.parse(readFileSync(path.join(FIXTURES, name), 'utf-8')) as T;
 
-type CurveFixture = { name: string; mint: string; curveAddress: string; dataBase64: string };
+type CurveFixture = { name: string; curveAddress: string; dataBase64: string };
 const curves = readFixture<readonly CurveFixture[]>('bonding-curve-accounts.json');
-
-// Deriving a curve address hashes on Node's thread pool, so under load it can finish after the
-// fixed number of event-loop turns these tests wait. The fixture addresses were derived on chain,
-// and curveTracker.test.ts checks the real derivation against them.
-vi.mock('../curveTracker/curveAddress.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../curveTracker/curveAddress.js')>();
-  const known = new Map(
-    (
-      JSON.parse(
-        readFileSync(
-          path.resolve(
-            path.dirname(fileURLToPath(import.meta.url)),
-            '../../tests/fixtures/bonding-curve-accounts.json',
-          ),
-          'utf-8',
-        ),
-      ) as readonly { mint: string; curveAddress: string }[]
-    ).map((f) => [f.mint, f.curveAddress]),
-  );
-  return {
-    ...actual,
-    curveAddressOf: (mint: string): Promise<string> =>
-      known.has(mint) ? Promise.resolve(known.get(mint) as string) : actual.curveAddressOf(mint),
-  };
-});
 const curve = (name: string): CurveFixture => {
   const found = curves.find((c) => c.name === name);
   if (found === undefined) throw new Error(`missing fixture ${name}`);
   return found;
 };
 const globalAccount = readFixture<{ dataBase64: string }>('pump-global-account.json');
-const feedSamples = readFixture<readonly { kind: string; frame: Record<string, unknown> }[]>(
-  'pumpportal-feed-samples.json',
-);
-const createTemplate = feedSamples.find((s) => s.kind === 'pumpCreate')?.frame ?? {};
-const migrationTemplate = feedSamples.find((s) => s.kind === 'pumpMigration')?.frame ?? {};
-
-const createFrameFor = (c: CurveFixture, isMayhemMode?: boolean): string => {
-  const { is_mayhem_mode: _, ...withoutFlag } = createTemplate;
-  return JSON.stringify({
-    ...withoutFlag,
-    mint: c.mint,
-    bondingCurveKey: c.curveAddress,
-    ...(isMayhemMode !== undefined && { is_mayhem_mode: isMayhemMode }),
-  });
-};
 
 const T0 = Date.UTC(2026, 11, 24);
 const DAY_MS = 24 * 60 * 60_000;
+// The slot the chain is at when the observer starts; curves below are created around it.
+const NOW_SLOT = 485_416_100n;
+const CREATED = 485_416_000n;
+
+// A curve account as the chain holds it, with the creation slot written in.
+const accountOf = (
+  c: CurveFixture,
+  creationSlot: bigint,
+  edit?: (data: Buffer) => void,
+): Buffer => {
+  const data = Buffer.from(c.dataBase64, 'base64');
+  data.writeBigUInt64LE(creationSlot, 166);
+  edit?.(data);
+  return data;
+};
+const sliceOf = (data: Buffer): string =>
+  zstdCompressSync(
+    data.subarray(CURVE_SLICE.offset, CURVE_SLICE.offset + CURVE_SLICE.length),
+  ).toString('base64');
 
 const opened: Database.Database[] = [];
 afterEach(() => {
@@ -88,7 +69,9 @@ afterEach(() => {
 
 type RpcRequest = { id: number; method: string; params: unknown[] };
 
-const setup = (options: { globalData?: string; failGlobalReads?: number } = {}) => {
+const setup = (
+  options: { globalData?: string; failGlobalReads?: number; refuseBlocks?: boolean } = {},
+) => {
   const order: string[] = [];
   const notified: string[] = [];
   const logLines: string[] = [];
@@ -126,12 +109,8 @@ const setup = (options: { globalData?: string; failGlobalReads?: number } = {}) 
     await settle();
   };
 
-  const accounts = new Map<string, FetchedAccount>([
-    [
-      PUMP_GLOBAL_ADDRESS,
-      { slot: 100n, dataBase64: options.globalData ?? globalAccount.dataBase64 },
-    ],
-    ...curves.map((c) => [c.curveAddress, { slot: 100n, dataBase64: c.dataBase64 }] as const),
+  const accounts = new Map<string, string>([
+    [PUMP_GLOBAL_ADDRESS, options.globalData ?? globalAccount.dataBase64],
   ]);
   let readSlot = 100n;
   let globalFailuresLeft = options.failGlobalReads ?? 0;
@@ -142,20 +121,25 @@ const setup = (options: { globalData?: string; failGlobalReads?: number } = {}) 
       globalFailuresLeft -= 1;
       throw new Error('rpc timed out');
     }
-    return new Map(
-      addresses.map(
-        (a) => [a, { slot: readSlot, dataBase64: accounts.get(a)?.dataBase64 ?? null }] as const,
-      ),
+    return new Map<string, FetchedAccount>(
+      addresses.map((a) => [a, { slot: readSlot, dataBase64: accounts.get(a) ?? null }] as const),
     );
+  };
+  let slotReads = 0;
+  const fetchSlot = async () => {
+    slotReads += 1;
+    return NOW_SLOT;
   };
 
   const rpcSockets: { emit: (data: unknown) => void; close: () => void; requests: RpcRequest[] }[] =
     [];
-  const subscriptionIdOf = new Map<string, number>();
+  // Each socket's own ids, by the params they were asked for.
+  let subscriptionIdOf = new Map<string, number>();
   let nextSubscriptionId = 1;
   const connectRpc: ConnectRpcSocket = () => {
     const listeners = new Set<RpcSocketListener>();
     const requests: RpcRequest[] = [];
+    subscriptionIdOf = new Map();
     const emitEvent = (event: Parameters<RpcSocketListener>[0]) => {
       for (const listener of [...listeners]) listener(event);
     };
@@ -166,44 +150,23 @@ const setup = (options: { globalData?: string; failGlobalReads?: number } = {}) 
       send: (raw) => {
         const request = JSON.parse(raw) as RpcRequest;
         requests.push(request);
-        if (request.method === 'accountSubscribe') {
+        if (request.method === 'programSubscribe') {
+          if (options.refuseBlocks === true) {
+            queueMicrotask(() =>
+              emit({
+                jsonrpc: '2.0',
+                id: request.id,
+                error: { code: -32602, message: 'too many filters' },
+              }),
+            );
+            return;
+          }
           const id = nextSubscriptionId++;
-          subscriptionIdOf.set(String(request.params[0]), id);
+          subscriptionIdOf.set(JSON.stringify(request.params), id);
           queueMicrotask(() => emit({ jsonrpc: '2.0', id: request.id, result: id }));
-        } else if (request.method === 'accountUnsubscribe') {
-          order.push('helius unsubscribe');
-          queueMicrotask(() => emit({ jsonrpc: '2.0', id: request.id, result: true }));
         }
       },
       close: () => order.push('helius socket closed'),
-      on: (listener) => listeners.add(listener),
-      off: (listener) => listeners.delete(listener),
-    };
-  };
-
-  const pumpPortalSockets: {
-    emit: (raw: string) => void;
-    drop: () => void;
-    sent: string[];
-  }[] = [];
-  const connectPumpPortal: ConnectPumpPortal = () => {
-    const listeners = new Set<PumpPortalListener>();
-    const sent: string[] = [];
-    pumpPortalSockets.push({
-      emit: (data) => {
-        for (const listener of [...listeners]) listener({ type: 'message', data });
-      },
-      drop: () => {
-        for (const listener of [...listeners]) listener({ type: 'close' });
-      },
-      sent,
-    });
-    queueMicrotask(() => {
-      for (const listener of [...listeners]) listener({ type: 'open' });
-    });
-    return {
-      send: (data) => sent.push(data),
-      close: () => order.push('pumpportal socket closed'),
       on: (listener) => listeners.add(listener),
       off: (listener) => listeners.delete(listener),
     };
@@ -218,12 +181,13 @@ const setup = (options: { globalData?: string; failGlobalReads?: number } = {}) 
     db,
     rpcWsUrl: 'wss://example.invalid/',
     fetchAccounts,
+    fetchSlot,
     createInternalId: () => `launch-${++ids}`,
     notify: (text) => notified.push(text),
     signal: controller.signal,
     connectRpc,
-    connectPumpPortal,
   }).then((result) => {
+    order.push('observer stopped');
     outcome = result;
     return result;
   });
@@ -234,25 +198,36 @@ const setup = (options: { globalData?: string; failGlobalReads?: number } = {}) 
     order,
     notified,
     rpcSockets,
-    pumpPortalSockets,
     release,
     outcome: () => outcome,
     pendingTimers: () => sleepers.length,
+    slotReads: () => slotReads,
     advance: (ms: number) => {
       nowMs += ms;
     },
     setReadSlot: (slot: bigint) => {
       readSlot = slot;
     },
-    frame: (raw: string) => pumpPortalSockets.at(-1)?.emit(raw),
-    notify: (c: CurveFixture, slot: number, dataBase64 = c.dataBase64) => {
-      const subscription = subscriptionIdOf.get(c.curveAddress);
+    // The chain's copy, which backfill reads.
+    holds: (c: CurveFixture, data: Buffer) => accounts.set(c.curveAddress, data.toString('base64')),
+    // Sent through the subscription for the curve's own creation block, unless told otherwise.
+    notify: (c: CurveFixture, slot: bigint, data: Buffer | string, viaBlock?: bigint) => {
+      const creationSlot = typeof data === 'string' ? CREATED : data.readBigUInt64LE(166);
+      const subscription = subscriptionIdOf.get(
+        JSON.stringify(creationBlockSubscription(viaBlock ?? creationSlot >> 8n)),
+      );
       rpcSockets.at(-1)?.emit({
         jsonrpc: '2.0',
-        method: 'accountNotification',
+        method: 'programNotification',
         params: {
           subscription,
-          result: { context: { slot }, value: { data: [dataBase64, 'base64'] } },
+          result: {
+            context: { slot: Number(slot) },
+            value: {
+              pubkey: c.curveAddress,
+              account: { data: [typeof data === 'string' ? data : sliceOf(data), 'base64+zstd'] },
+            },
+          },
         },
       });
     },
@@ -269,59 +244,77 @@ const settle = async (): Promise<void> => {
   for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve));
 };
 
-const standard = curve('standard_traded');
-const mayhem = curve('mayhem_live');
+const curveA = curve('standard_traded');
+const curveB = curve('standard_untraded');
 
 describe('a normal run', () => {
-  test('launches, snapshots, migrations and the session all land in the database', async () => {
+  test('it subscribes the creation blocks around the current slot, once each', async () => {
     const h = setup();
     await settle();
-    expect(h.pumpPortalSockets[0]?.sent).toEqual(PUMPPORTAL_SUBSCRIPTIONS);
 
-    h.frame(createFrameFor(standard));
-    h.frame(createFrameFor(mayhem));
-    h.frame(JSON.stringify(migrationTemplate));
-    h.frame('not json');
+    const blocks = (h.rpcSockets[0]?.requests ?? [])
+      .filter((r) => r.method === 'programSubscribe')
+      .map((r) => JSON.stringify(r.params));
+    const current = NOW_SLOT >> 8n;
+    const expected: string[] = [];
+    for (let b = current - BLOCKS_BEHIND; b <= current + BLOCKS_AHEAD; b += 1n) {
+      expected.push(JSON.stringify(creationBlockSubscription(b)));
+    }
+    expect(blocks.sort()).toEqual(expected.sort());
+    expect(h.slotReads()).toBe(1);
+    await h.stop();
+  });
+
+  test('new curves become launches with their snapshots, and the session is recorded', async () => {
+    const h = setup();
     await settle();
     h.advance(400);
-    h.notify(standard, 101);
-    h.notify(mayhem, 101);
+    h.notify(curveA, CREATED, accountOf(curveA, CREATED));
+    h.notify(curveB, CREATED + 1n, accountOf(curveB, CREATED + 1n));
+    h.notify(
+      curveA,
+      CREATED + 2n,
+      accountOf(curveA, CREATED, (d) => d.writeBigUInt64LE(1n, 24)),
+    );
     await settle();
     h.advance(1_000);
 
     expect(await h.stop()).toEqual({ kind: 'stopped', reason: 'signal' });
     expect(
       h.rows(
-        'SELECT mint, internal_id, curve_address, curve_class, end_reason, snapshots_emitted FROM launches ORDER BY id',
+        `SELECT curve_address, mint, internal_id, detection, creation_slot, curve_class, end_reason,
+                snapshots_emitted FROM launches ORDER BY id`,
       ),
     ).toEqual([
       {
-        mint: standard.mint,
+        curve_address: curveA.curveAddress,
+        mint: null,
         internal_id: 'launch-1',
-        curve_address: standard.curveAddress,
+        detection: 'created',
+        creation_slot: CREATED,
         curve_class: 'standard',
         end_reason: 'stopped',
         snapshots_emitted: 2n,
       },
       {
-        mint: mayhem.mint,
+        curve_address: curveB.curveAddress,
+        mint: null,
         internal_id: 'launch-2',
-        curve_address: mayhem.curveAddress,
-        curve_class: 'mayhem',
+        detection: 'created',
+        creation_slot: CREATED + 1n,
+        curve_class: 'standard',
         end_reason: 'stopped',
-        snapshots_emitted: 2n,
+        snapshots_emitted: 1n,
       },
     ]);
     expect(
-      h.rows('SELECT launch_id, slot, source FROM curve_snapshots ORDER BY launch_id, slot'),
+      h.rows(
+        'SELECT launch_id, slot, source, real_token_reserves FROM curve_snapshots ORDER BY launch_id, slot',
+      ),
     ).toEqual([
-      { launch_id: 1n, slot: 100n, source: 'initial_read' },
-      { launch_id: 1n, slot: 101n, source: 'notification' },
-      { launch_id: 2n, slot: 100n, source: 'initial_read' },
-      { launch_id: 2n, slot: 101n, source: 'notification' },
-    ]);
-    expect(h.rows('SELECT mint, signature FROM pump_migrations')).toEqual([
-      { mint: migrationTemplate['mint'], signature: migrationTemplate['signature'] },
+      expect.objectContaining({ launch_id: 1n, slot: CREATED, source: 'notification' }),
+      { launch_id: 1n, slot: CREATED + 2n, source: 'notification', real_token_reserves: 1n },
+      expect.objectContaining({ launch_id: 2n, slot: CREATED + 1n, source: 'notification' }),
     ]);
     expect(
       h.rows(
@@ -332,7 +325,7 @@ describe('a normal run', () => {
         started_at_ms: BigInt(T0),
         ended_at_ms: BigInt(T0 + 1_400),
         end_reason: 'signal',
-        snapshots_written: 4n,
+        snapshots_written: 3n,
         snapshots_dropped: 0n,
         snapshots_refused: 0n,
       },
@@ -340,46 +333,58 @@ describe('a normal run', () => {
     expect(h.rows('SELECT * FROM feed_gaps')).toEqual([]);
   });
 
-  test('shutdown stops new launches first, then tracking, then the Helius socket', async () => {
+  test('a curve first seen after its creation slot is a late launch, and an older one is ignored', async () => {
     const h = setup();
     await settle();
-    h.frame(createFrameFor(standard));
+    h.notify(curveA, CREATED + 100n, accountOf(curveA, CREATED));
+    // Older than the watched blocks: it can only come through a block kept for a tracked curve.
+    h.notify(curveB, CREATED + 100n, accountOf(curveB, CREATED - 20_000n), CREATED >> 8n);
     await settle();
     await h.stop();
 
-    expect(h.order).toEqual([
-      'pumpportal socket closed',
-      'helius unsubscribe',
-      'helius socket closed',
+    expect(h.rows('SELECT curve_address, detection FROM launches')).toEqual([
+      { curve_address: curveA.curveAddress, detection: 'late' },
     ]);
+    expect(h.logLines.find((line) => line.includes('"msg":"observer stats"'))).toContain(
+      '"ignored":1',
+    );
+  });
+
+  test('shutdown ends every tracked curve before the Helius socket closes', async () => {
+    const h = setup();
+    await settle();
+    h.notify(curveA, CREATED, accountOf(curveA, CREATED));
+    await settle();
+    await h.stop();
+
+    expect(h.order).toEqual(['helius socket closed', 'observer stopped']);
+    expect(h.rows('SELECT end_reason FROM launches')).toEqual([{ end_reason: 'stopped' }]);
     expect(h.pendingTimers()).toBe(0);
   });
 
-  test('an account that does not decode is logged once for the coin, with its size', async () => {
+  test('an account that does not decode is logged once for the curve, with its size', async () => {
     const h = setup();
     await settle();
-    h.frame(createFrameFor(standard));
-    await settle();
-    h.notify(standard, 101, '');
-    h.notify(standard, 102, '');
+    h.notify(curveA, CREATED, 'AAAA');
+    h.notify(curveA, CREATED + 1n, 'AAAA');
     await settle();
     await h.stop();
 
     const undecoded = h.logLines.filter((line) => line.includes('curve account did not decode'));
     expect(undecoded).toHaveLength(1);
-    expect(undecoded[0]).toContain(`"mint":"${standard.mint}"`);
-    expect(undecoded[0]).toContain('"bytes":0');
+    expect(undecoded[0]).toContain(`"curve":"${curveA.curveAddress}"`);
+    expect(undecoded[0]).toContain('"bytes":4');
   });
 
-  test('a snapshot that breaks the reserve invariant is stored and logged once for the coin', async () => {
+  test('a snapshot that breaks the reserve invariant is stored and logged once for the curve', async () => {
     const h = setup();
     await settle();
-    h.frame(createFrameFor(standard));
-    await settle();
-    const broken = Buffer.from(standard.dataBase64, 'base64');
-    broken[8] = (broken[8] ?? 0) ^ 1;
-    h.notify(standard, 101, broken.toString('base64'));
-    h.notify(standard, 102, broken.toString('base64'));
+    h.notify(curveA, CREATED, accountOf(curveA, CREATED));
+    const broken = accountOf(curveA, CREATED, (d) => {
+      d[8] = (d[8] ?? 0) ^ 1;
+    });
+    h.notify(curveA, CREATED + 1n, broken);
+    h.notify(curveA, CREATED + 2n, broken);
     await settle();
     await h.stop();
 
@@ -389,66 +394,45 @@ describe('a normal run', () => {
       '"invariantViolations":2',
     );
   });
-});
 
-describe('Mayhem launches', () => {
-  test('a launch flagged Mayhem is counted and never recorded, subscribed or read', async () => {
-    const h = setup();
+  test('refused block subscriptions are logged, counted and raised through notify', async () => {
+    const h = setup({ refuseBlocks: true });
     await settle();
-    h.frame(createFrameFor(mayhem, true));
-    h.frame(createFrameFor(standard, false));
-    await settle();
-    await h.release(1_000);
+    await h.release(WATCHDOG_INTERVAL_MS);
     await h.stop();
 
-    expect(h.rows('SELECT mint FROM launches')).toEqual([{ mint: standard.mint }]);
-    const subscribed = h.rpcSockets.flatMap((s) =>
-      s.requests.filter((r) => r.method === 'accountSubscribe').map((r) => r.params[0]),
+    expect(h.logLines.filter((line) => line.includes('subscription refused'))[0]).toContain(
+      '"reason":"too many filters"',
     );
-    expect(subscribed).toEqual([standard.curveAddress]);
-    expect(h.readAddresses()).not.toContain(mayhem.curveAddress);
-    expect(h.logLines.find((line) => line.includes('"msg":"observer stats"'))).toContain(
-      '"mayhemSkipped":1',
-    );
+    expect(h.notified[0]).toMatch(/^🚨 Helius refused \d+ more creation block subscriptions/);
   });
 });
 
 describe('feed gaps', () => {
-  test('a Helius drop is recorded when it happens and closed when the socket is back', async () => {
+  test('a Helius drop is recorded, and tracked curves are read back once their block is subscribed again', async () => {
     const h = setup();
     await settle();
-    h.frame(createFrameFor(standard));
+    h.notify(curveA, CREATED, accountOf(curveA, CREATED));
     await settle();
     h.advance(5_000);
     h.rpcSockets[0]?.close();
     await settle();
     h.advance(1_000);
-    h.setReadSlot(200n);
+    h.setReadSlot(CREATED + 300n);
+    h.holds(
+      curveA,
+      accountOf(curveA, CREATED, (d) => d.writeBigUInt64LE(7n, 24)),
+    );
     await h.release(1_000);
     await h.stop();
 
     expect(h.rows('SELECT feed, dropped_at_ms, restored_at_ms FROM feed_gaps')).toEqual([
       { feed: 'helius', dropped_at_ms: BigInt(T0 + 5_000), restored_at_ms: BigInt(T0 + 6_000) },
     ]);
-    expect(h.rows("SELECT count(*) AS n FROM curve_snapshots WHERE source = 'backfill'")).toEqual([
-      { n: 1n },
-    ]);
-  });
-
-  test('a PumpPortal drop is recorded the same way', async () => {
-    const h = setup();
-    await settle();
-    h.advance(3_000);
-    h.pumpPortalSockets[0]?.drop();
-    await settle();
-    h.advance(1_000);
-    await h.release(1_000);
-    await h.stop();
-
-    expect(h.rows('SELECT feed, dropped_at_ms, restored_at_ms FROM feed_gaps')).toEqual([
-      { feed: 'pumpportal', dropped_at_ms: BigInt(T0 + 3_000), restored_at_ms: BigInt(T0 + 4_000) },
-    ]);
-    expect(h.pumpPortalSockets[1]?.sent).toEqual(PUMPPORTAL_SUBSCRIPTIONS);
+    expect(
+      h.rows("SELECT slot, real_token_reserves FROM curve_snapshots WHERE source = 'backfill'"),
+    ).toEqual([{ slot: CREATED + 300n, real_token_reserves: 7n }]);
+    expect(h.readAddresses().filter((a) => a === curveA.curveAddress)).toHaveLength(1);
   });
 
   test('a feed down for 2 minutes raises an alarm through notify, and the all-clear follows', async () => {
@@ -463,6 +447,7 @@ describe('feed gaps', () => {
     await h.release(1_000);
     await h.release(WATCHDOG_INTERVAL_MS);
     h.advance(2 * 60_000);
+    h.notify(curveA, CREATED, accountOf(curveA, CREATED));
     await h.release(WATCHDOG_INTERVAL_MS);
     await h.stop();
 
@@ -474,8 +459,6 @@ describe('feed gaps', () => {
 
   test('each daily summary counts only the Helius calls of its own day', async () => {
     const h = setup();
-    await settle();
-    h.frame(createFrameFor(standard));
     await settle();
     await h.release(1_000);
     h.advance(DAY_MS);
@@ -493,9 +476,8 @@ describe('feed gaps', () => {
   test('at midnight UTC the day is summarised through notify', async () => {
     const h = setup();
     await settle();
-    h.frame(createFrameFor(standard));
-    await settle();
-    h.notify(standard, 101);
+    h.notify(curveA, CREATED, accountOf(curveA, CREATED));
+    h.notify(curveB, CREATED + 9n, accountOf(curveB, CREATED));
     await settle();
     await h.release(1_000);
     h.advance(DAY_MS);
@@ -504,29 +486,15 @@ describe('feed gaps', () => {
 
     expect(h.notified).toHaveLength(1);
     expect(h.notified[0]).toContain('📊 Daily summary, 2026-12-24T00:00 to 2026-12-25T00:00 UTC');
-    expect(h.notified[0]).toContain('Launches: 1 (standard 1)');
+    expect(h.notified[0]).toContain('Launches: 2 (created 1, late 1)');
     expect(h.notified[0]).toContain('Snapshots: 2 written, 0 dropped, 0 refused');
     expect(h.notified[0]).toContain('MB streamed and 1 call,');
-  });
-
-  test('a launch whose first snapshot is still buffered at midnight is counted with its class', async () => {
-    const h = setup();
-    await settle();
-    h.advance(DAY_MS - 500);
-    h.frame(createFrameFor(standard));
-    await settle();
-    h.advance(500);
-    await h.release(DAY_MS);
-    await h.stop();
-
-    expect(h.notified[0]).toContain('Launches: 1 (standard 1)');
   });
 
   test('the next summary covers only the next day', async () => {
     const h = setup();
     await settle();
-    h.frame(createFrameFor(standard));
-    h.frame(createFrameFor(mayhem, true));
+    h.notify(curveA, CREATED, accountOf(curveA, CREATED));
     await settle();
     await h.release(1_000);
     h.advance(DAY_MS);
@@ -536,8 +504,7 @@ describe('feed gaps', () => {
     await h.stop();
 
     expect(h.notified).toHaveLength(2);
-    expect(h.notified[0]).toContain('Mayhem launches skipped: 1\n');
-    expect(h.notified[1]).toContain('Mayhem launches skipped: 0\n');
+    expect(h.notified[0]).toContain('Launches: 1 (created 1)');
     expect(h.notified[1]).toContain('2026-12-25T00:00 to 2026-12-26T00:00 UTC');
     expect(h.notified[1]).toContain('Launches: 0\n');
     expect(h.notified[1]).toContain('Snapshots: 0 written');
@@ -568,7 +535,6 @@ describe('refusing to start', () => {
     expect(outcome.kind === 'refused_to_start' && outcome.reason).toContain(
       'launch constants changed: initialRealTokenReserves',
     );
-    expect(h.pumpPortalSockets).toHaveLength(0);
     expect(h.rpcSockets).toHaveLength(0);
     expect(h.rows('SELECT * FROM sessions')).toEqual([]);
   });
@@ -585,7 +551,7 @@ describe('refusing to start', () => {
       kind: 'refused_to_start',
       reason: 'could not read the Global account: rpc timed out',
     });
-    expect(h.pumpPortalSockets).toHaveLength(0);
+    expect(h.rpcSockets).toHaveLength(0);
   });
 
   test('a stop signal while waiting to retry the Global read is a clean stop, not a refusal', async () => {
@@ -594,7 +560,7 @@ describe('refusing to start', () => {
 
     expect(h.pendingTimers()).toBe(1);
     expect(await h.stop()).toEqual({ kind: 'stopped', reason: 'signal' });
-    expect(h.pumpPortalSockets).toHaveLength(0);
+    expect(h.rpcSockets).toHaveLength(0);
   });
 
   test('a Global read that fails because it was cut short by a stop is a clean stop', async () => {
@@ -611,7 +577,7 @@ describe('refusing to start', () => {
     }
     await settle();
 
-    expect(h.pumpPortalSockets).toHaveLength(1);
+    expect(h.rpcSockets).toHaveLength(1);
     expect(await h.stop()).toEqual({ kind: 'stopped', reason: 'signal' });
   });
 });

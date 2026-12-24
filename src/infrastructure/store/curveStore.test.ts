@@ -45,7 +45,6 @@ const snapshotOf = (
   overrides: Partial<CurveSnapshotObserved> = {},
   state: Partial<BondingCurveState> = {},
 ): CurveSnapshotObserved => ({
-  mint: f.mint,
   curveAddress: f.curveAddress,
   slot,
   observedAt: new Date(T0 + 400),
@@ -56,13 +55,14 @@ const snapshotOf = (
 
 const launchOf = (f: CurveFixture): LaunchDetected => ({
   internalId: `id-${f.name}`,
-  mint: f.mint,
+  curveAddress: f.curveAddress,
   creatorWallet: '11111111111111111111111111111111',
+  creationSlot: 485_000_000n,
   detectedAt: new Date(T0),
+  detection: 'created',
 });
 
 const endedOf = (f: CurveFixture): CurveTrackingEnded => ({
-  mint: f.mint,
   curveAddress: f.curveAddress,
   reason: 'window_elapsed',
   endedAt: new Date(T0 + 1_800_000),
@@ -123,7 +123,8 @@ const setup = () => {
     },
     count: (table: string): bigint =>
       (db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: bigint }).n,
-    launchRow: (mint: string) => db.prepare('SELECT * FROM launches WHERE mint = ?').get(mint),
+    launchRow: (curveAddress: string) =>
+      db.prepare('SELECT * FROM launches WHERE curve_address = ?').get(curveAddress),
   };
 };
 
@@ -202,7 +203,7 @@ describe('sessions', () => {
 });
 
 describe('snapshots', () => {
-  const sources = ['notification', 'initial_read', 'backfill'] as const;
+  const sources = ['notification', 'backfill'] as const;
 
   test('every fixture curve reads back with the exact same values and source', () => {
     const h = started();
@@ -210,7 +211,7 @@ describe('snapshots', () => {
       h.store.recordLaunch(launchOf(f));
       h.store.recordSnapshot(
         snapshotOf(f, 7n, {
-          source: sources[index % 3] ?? 'notification',
+          source: sources[index % 2] ?? 'notification',
           observedAt: new Date(T0 + index),
         }),
       );
@@ -225,13 +226,13 @@ describe('snapshots', () => {
             `SELECT s.slot, s.observed_at_ms, s.source, s.virtual_token_reserves,
                     s.virtual_quote_reserves, s.real_token_reserves, s.real_quote_reserves,
                     s.token_total_supply, s.complete
-               FROM curve_snapshots s JOIN launches l ON l.id = s.launch_id WHERE l.mint = ?`,
+               FROM curve_snapshots s JOIN launches l ON l.id = s.launch_id WHERE l.curve_address = ?`,
           )
-          .get(f.mint),
+          .get(f.curveAddress),
       ).toEqual({
         slot: 7n,
         observed_at_ms: BigInt(T0 + index),
-        source: sources[index % 3],
+        source: sources[index % 2],
         virtual_token_reserves: state.virtualTokenReserves,
         virtual_quote_reserves: state.virtualQuoteReserves,
         real_token_reserves: state.realTokenReserves,
@@ -305,7 +306,7 @@ describe('snapshots', () => {
     });
   });
 
-  test('a snapshot for a mint with no launch row is refused and counted', () => {
+  test('a snapshot for a curve with no launch row is refused and counted', () => {
     const h = started();
     h.store.recordSnapshot(snapshotOf(fixture('standard_traded'), 1n));
     h.store.flush();
@@ -444,22 +445,41 @@ describe('snapshots', () => {
 describe('launches', () => {
   const names = ['standard_traded', 'mayhem_live', 'non_sol_quote_live'];
 
-  test('a launch row gets its curve, class and quote mint when its first snapshot is stored', () => {
+  test('a launch row starts from the chain, and gets its class and quote mint from its first snapshot', () => {
     const h = started();
     for (const name of names) h.store.recordSnapshot(snapshotOf(h.tracked(name), 1n));
-    expect(h.launchRow(fixture('mayhem_live').mint)).toMatchObject({ curve_class: null });
+    expect(h.launchRow(fixture('mayhem_live').curveAddress)).toMatchObject({
+      curve_class: null,
+      mint: null,
+      detection: 'created',
+      creation_slot: 485_000_000n,
+    });
     h.store.flush();
 
     for (const name of names) {
       const f = fixture(name);
-      expect(h.launchRow(f.mint)).toMatchObject({
+      expect(h.launchRow(f.curveAddress)).toMatchObject({
         internal_id: `id-${name}`,
         session_id: 1n,
-        curve_address: f.curveAddress,
         curve_class: classifyBondingCurve(stateOf(f)),
         quote_mint: stateOf(f).quoteMint,
       });
     }
+  });
+
+  test('a launch from the chain must carry its curve and creation slot', () => {
+    const h = started();
+    const insert = (curve: string | null, slot: bigint | null) =>
+      h.db
+        .prepare(
+          `INSERT INTO launches (curve_address, internal_id, creator_wallet, detected_at_ms,
+             session_id, detection, creation_slot) VALUES (?, 'x', 'w', 0, 1, 'late', ?)`,
+        )
+        .run(curve, slot);
+
+    expect(() => insert(null, 1n)).toThrow(/CHECK/);
+    expect(() => insert('C', null)).toThrow(/CHECK/);
+    expect(() => insert('C', 1n)).not.toThrow();
   });
 
   test('if the batch with the first snapshot fails, the description is retried with it', () => {
@@ -468,12 +488,12 @@ describe('launches', () => {
     failInserts(h.db);
     h.store.recordSnapshot(snapshotOf(f, 1n));
     h.store.flush();
-    expect(h.launchRow(f.mint)).toMatchObject({ curve_class: null });
+    expect(h.launchRow(f.curveAddress)).toMatchObject({ curve_class: null });
 
     recoverInserts(h.db);
     h.store.flush();
 
-    expect(h.launchRow(f.mint)).toMatchObject({ curve_class: 'mayhem' });
+    expect(h.launchRow(f.curveAddress)).toMatchObject({ curve_class: 'mayhem' });
   });
 
   test('if the commit itself fails, the description is retried with the batch', () => {
@@ -487,12 +507,12 @@ describe('launches', () => {
     `);
     h.store.recordSnapshot(snapshotOf(f, 1n));
     h.store.flush();
-    expect(h.launchRow(f.mint)).toMatchObject({ curve_class: null });
+    expect(h.launchRow(f.curveAddress)).toMatchObject({ curve_class: null });
 
     h.db.exec('DROP TRIGGER fail_at_commit');
     h.store.flush();
 
-    expect(h.launchRow(f.mint)).toMatchObject({ curve_class: 'mayhem' });
+    expect(h.launchRow(f.curveAddress)).toMatchObject({ curve_class: 'mayhem' });
   });
 
   test('a launch is described once, not on every batch', () => {
@@ -504,7 +524,7 @@ describe('launches', () => {
     h.store.recordSnapshot(snapshotOf(f, 2n));
     h.store.flush();
 
-    expect(h.launchRow(f.mint)).toMatchObject({ curve_class: 'mayhem' });
+    expect(h.launchRow(f.curveAddress)).toMatchObject({ curve_class: 'mayhem' });
   });
 
   test('the same launch reported twice keeps the first row', () => {
@@ -523,8 +543,7 @@ describe('launches', () => {
     const f = h.tracked('standard_traded');
     h.store.recordTrackingEnded(endedOf(f));
 
-    expect(h.launchRow(f.mint)).toMatchObject({
-      curve_address: f.curveAddress,
+    expect(h.launchRow(f.curveAddress)).toMatchObject({
       ended_at_ms: BigInt(T0 + 1_800_000),
       end_reason: 'window_elapsed',
       snapshots_emitted: 42n,
@@ -545,39 +564,19 @@ describe('launches', () => {
   });
 });
 
-describe('migrations and feed gaps', () => {
-  test('a migration is stored once even if PumpPortal repeats it', () => {
-    const h = started();
-    const migration = { mint: 'M', signature: 'S', reportedAt: new Date(T0 + 500) };
-    h.store.recordMigration(migration);
-    h.store.recordMigration(migration);
-
-    expect(
-      h.db.prepare('SELECT mint, signature, reported_at_ms FROM pump_migrations').all(),
-    ).toEqual([{ mint: 'M', signature: 'S', reported_at_ms: BigInt(T0 + 500) }]);
-  });
-
-  test('a gap is opened on drop and closed on restore, per feed', () => {
+describe('feed gaps', () => {
+  test('a gap is opened on drop and closed on restore', () => {
     const h = started();
     h.store.recordFeedDropped('helius', new Date(T0 + 1_000));
-    h.store.recordFeedDropped('pumpportal', new Date(T0 + 2_000));
-    h.store.recordFeedRestored('helius', new Date(T0 + 3_500));
 
     expect(
       h.db.prepare('SELECT session_id, feed, dropped_at_ms, restored_at_ms FROM feed_gaps').all(),
     ).toEqual([
-      {
-        session_id: 1n,
-        feed: 'helius',
-        dropped_at_ms: BigInt(T0 + 1_000),
-        restored_at_ms: BigInt(T0 + 3_500),
-      },
-      {
-        session_id: 1n,
-        feed: 'pumpportal',
-        dropped_at_ms: BigInt(T0 + 2_000),
-        restored_at_ms: null,
-      },
+      { session_id: 1n, feed: 'helius', dropped_at_ms: BigInt(T0 + 1_000), restored_at_ms: null },
+    ]);
+    h.store.recordFeedRestored('helius', new Date(T0 + 3_500));
+    expect(h.db.prepare('SELECT restored_at_ms FROM feed_gaps').all()).toEqual([
+      { restored_at_ms: BigInt(T0 + 3_500) },
     ]);
   });
 
@@ -596,37 +595,33 @@ describe('migrations and feed gaps', () => {
 });
 
 describe('period counts', () => {
-  test('counts launches by class, migrations and downtime inside the period only', () => {
+  test('counts launches by how they were found, migrations and downtime inside the period only', () => {
     const h = started();
     const day = (ms: number) => new Date(T0 + ms);
     h.store.recordSnapshot(snapshotOf(h.tracked('standard_traded'), 1n));
     h.store.recordSnapshot(snapshotOf(h.tracked('mayhem_live'), 1n));
     h.store.recordLaunch({ ...launchOf(fixture('mayhem_migrated')), detectedAt: day(-1) });
-    h.store.recordLaunch(launchOf(fixture('non_sol_quote_live')));
+    h.store.recordLaunch({ ...launchOf(fixture('non_sol_quote_live')), detection: 'late' });
+    h.db
+      .prepare(
+        `INSERT INTO launches (mint, internal_id, creator_wallet, detected_at_ms, session_id, detection)
+         VALUES ('M', 'old', 'w', ?, 1, 'pumpportal')`,
+      )
+      .run(T0 + 5);
     h.store.flush();
     h.store.recordTrackingEnded({
       ...endedOf(fixture('mayhem_live')),
       reason: 'migrated',
       endedAt: day(500),
     });
-    h.store.recordMigration({ mint: 'A', signature: 'S1', reportedAt: day(-1) });
-    h.store.recordMigration({ mint: 'B', signature: 'S2', reportedAt: day(0) });
-    h.store.recordMigration({ mint: 'C', signature: 'S3', reportedAt: day(9_999) });
-    h.store.recordMigration({ mint: 'D', signature: 'S4', reportedAt: day(10_000) });
     h.store.recordFeedDropped('helius', day(-1_000));
     h.store.recordFeedRestored('helius', day(2_000));
     h.store.recordFeedDropped('helius', day(9_000));
-    h.store.recordFeedDropped('pumpportal', day(3_000));
-    h.store.recordFeedRestored('pumpportal', day(4_000));
 
     expect(h.store.countPeriod(day(0), day(10_000))).toEqual({
-      launchesByClass: { standard: 1, mayhem: 1, unknown: 1 },
+      launchesByDetection: { created: 2, late: 1, pumpportal: 1 },
       migratedWhileTracked: 1,
-      migrationsReported: 2,
-      gaps: [
-        { feed: 'helius', count: 2, downMs: 3_000 },
-        { feed: 'pumpportal', count: 1, downMs: 1_000 },
-      ],
+      gaps: [{ feed: 'helius', count: 2, downMs: 3_000 }],
     });
   });
 });
