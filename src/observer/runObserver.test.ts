@@ -71,7 +71,12 @@ afterEach(() => {
 type RpcRequest = { id: number; method: string; params: unknown[] };
 
 const setup = (
-  options: { globalData?: string; failGlobalReads?: number; refuseBlocks?: boolean } = {},
+  options: {
+    globalData?: string;
+    failGlobalReads?: number;
+    refuseBlocks?: boolean;
+    power?: { current: 'ac' | 'battery' | 'unknown' };
+  } = {},
 ) => {
   const order: string[] = [];
   const notified: string[] = [];
@@ -84,6 +89,7 @@ const setup = (
   opened.push(db);
 
   let nowMs = 0;
+  let powerReadBefore = false;
   const sleepers: { ms: number; resolve: () => void }[] = [];
   const clock: Clock = {
     now: () => new Date(T0 + nowMs),
@@ -192,6 +198,16 @@ const setup = (
     notify: (text) => notified.push(text),
     signal: controller.signal,
     connectRpc,
+    ...(options.power === undefined
+      ? {}
+      : {
+          // A real read takes a few milliseconds, so the clock moves before the first one answers.
+          readPowerSource: async () => {
+            if (!powerReadBefore) nowMs += 40;
+            powerReadBefore = true;
+            return options.power?.current ?? 'unknown';
+          },
+        }),
   }).then((result) => {
     order.push('observer stopped');
     outcome = result;
@@ -485,6 +501,38 @@ describe('feed gaps', () => {
     expect(h.rows('SELECT count(*) AS open FROM block_gaps WHERE confirmed_at_ms IS NULL')).toEqual(
       [{ open: 0n }],
     );
+  });
+
+  test('two minutes on battery raises an alarm, and mains power clears it', async () => {
+    const power = { current: 'battery' as 'ac' | 'battery' | 'unknown' };
+    const h = setup({ power });
+    await settle();
+    await h.release(WATCHDOG_INTERVAL_MS);
+    // The first read answered 40 ms after its tick; the next tick still comes 30 s after the last.
+    h.advance(WATCHDOG_INTERVAL_MS - 40);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    for (let i = 0; i < 3; i++) {
+      h.advance(WATCHDOG_INTERVAL_MS);
+      await h.release(WATCHDOG_INTERVAL_MS);
+    }
+    expect(h.notified.filter((m) => m.includes('battery'))).toEqual([
+      '🚨 running on battery power for 2 min; recording stops if the machine sleeps',
+    ]);
+
+    power.current = 'unknown';
+    h.advance(WATCHDOG_INTERVAL_MS);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    power.current = 'ac';
+    h.advance(WATCHDOG_INTERVAL_MS);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    h.advance(WATCHDOG_INTERVAL_MS);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    await h.stop();
+
+    // A reading lands a tick after it is asked for: on battery from 0 s, mains is first seen at 210 s.
+    expect(h.notified.filter((m) => m.includes('mains'))).toEqual([
+      '✅ back on mains power (after 4 min)',
+    ]);
   });
 
   test('a feed down for 2 minutes raises an alarm through notify, and the all-clear follows', async () => {

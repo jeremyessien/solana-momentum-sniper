@@ -10,6 +10,7 @@ import {
   NO_LAUNCHES_MS,
   NO_NOTIFICATIONS_MS,
   type Observation,
+  ON_BATTERY_MS,
   projectedFreeTierShare,
   type WatchdogState,
 } from './watchdog.js';
@@ -21,6 +22,7 @@ const healthy = (nowMs: number, overrides: Partial<Observation> = {}): Observati
   lastNotificationAtMs: nowMs,
   blocks: 23,
   heliusDownSinceMs: undefined,
+  onBatterySinceMs: undefined,
   heliusBytes: 0,
   heliusCalls: 0,
   dataErrors: 0,
@@ -100,6 +102,27 @@ describe('no notifications', () => {
   test('fires when no block is subscribed, saying so', () => {
     expect(run([healthy(NO_NOTIFICATIONS_MS, { lastNotificationAtMs: 0, blocks: 0 })])).toEqual([
       ['🚨 0 creation blocks subscribed but no Helius update for 3 min'],
+    ]);
+  });
+});
+
+describe('on battery', () => {
+  test('fires after 2 minutes on battery, and clears on mains power saying how long it lasted', () => {
+    const battery = (nowMs: number) => healthy(nowMs, { onBatterySinceMs: MIN });
+    const messages = run([
+      battery(MIN + ON_BATTERY_MS - 1),
+      battery(MIN + ON_BATTERY_MS),
+      battery(20 * MIN),
+      healthy(21 * MIN),
+      healthy(22 * MIN),
+    ]);
+
+    expect(messages).toEqual([
+      [],
+      ['🚨 running on battery power for 2 min; recording stops if the machine sleeps'],
+      [],
+      ['✅ back on mains power (after 20 min)'],
+      [],
     ]);
   });
 });
