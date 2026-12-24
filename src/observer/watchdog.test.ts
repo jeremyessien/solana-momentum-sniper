@@ -4,6 +4,8 @@ import {
   DATA_ERROR_REPEAT_MS,
   evaluateWatchdog,
   FEED_DOWN_MS,
+  FREE_CREDITS_PER_MONTH,
+  heliusCredits,
   initialWatchdogState,
   NO_LAUNCHES_MS,
   NO_NOTIFICATIONS_MS,
@@ -21,6 +23,7 @@ const healthy = (nowMs: number, overrides: Partial<Observation> = {}): Observati
   heliusDownSinceMs: undefined,
   pumpPortalDownSinceMs: undefined,
   heliusBytes: 0,
+  heliusCalls: 0,
   dataErrors: 0,
   trackingFailures: 0,
   ...overrides,
@@ -124,10 +127,24 @@ describe('feeds down', () => {
 });
 
 describe('credit budget', () => {
-  const bytesPerMsAt = (share: number): number => share / projectedFreeTierShare(1);
+  const bytesPerMsAt = (share: number): number =>
+    share / projectedFreeTierShare(heliusCredits(1, 0));
 
   test('the projection matches the design note: 0.389 MB/min is about 34% of the free tier', () => {
-    expect(projectedFreeTierShare(389_000 / MIN)).toBeCloseTo(0.336, 3);
+    expect(projectedFreeTierShare(heliusCredits(389_000, 0) / MIN)).toBeCloseTo(0.336, 3);
+  });
+
+  test('RPC calls count at a credit each, so calls alone can raise the alarm', () => {
+    const callsPerHour = 0.8 * (FREE_CREDITS_PER_MONTH / (30 * 24));
+    const messages = run([
+      healthy(0, { heliusCalls: 0 }),
+      healthy(BUDGET_WINDOW_MS, { heliusCalls: callsPerHour }),
+    ]);
+
+    expect(messages).toEqual([
+      [],
+      ['🚨 Helius usage projects to 80% of the free credits this month'],
+    ]);
   });
 
   test('waits for a full hour of traffic before judging', () => {
@@ -156,10 +173,10 @@ describe('credit budget', () => {
 
     expect(messages).toEqual([
       [],
-      ['🚨 Helius traffic projects to 75% of the free credits this month'],
+      ['🚨 Helius usage projects to 75% of the free credits this month'],
       [],
       [],
-      ['✅ Helius traffic is back under 70% of the free credits'],
+      ['✅ Helius usage is back under 70% of the free credits'],
     ]);
   });
 
@@ -173,13 +190,12 @@ describe('credit budget', () => {
       healthy(2 * BUDGET_WINDOW_MS, { heliusBytes: l1 + high * BUDGET_WINDOW_MS }),
     ]);
 
-    expect(messages[2]).toEqual([
-      '🚨 Helius traffic projects to 90% of the free credits this month',
-    ]);
+    expect(messages[2]).toEqual(['🚨 Helius usage projects to 90% of the free credits this month']);
   });
 
   test('stays quiet at 70% or below', () => {
-    const rate = bytesPerMsAt(0.7);
+    // Converting bytes to credits and back can land a rounding error above exactly 70%.
+    const rate = bytesPerMsAt(0.7 - 1e-12);
     expect(
       run([
         healthy(0, { heliusBytes: 0 }),
@@ -217,9 +233,9 @@ describe('tracking failures', () => {
     ]);
 
     expect(messages).toEqual([
-      ['🚨 3 new coins could not be tracked on Helius (check the logs)'],
+      ['🚨 Helius refused to track 3 more coins (check the logs)'],
       [],
-      ['🚨 897 new coins could not be tracked on Helius (check the logs)'],
+      ['🚨 Helius refused to track 897 more coins (check the logs)'],
     ]);
   });
 
@@ -231,7 +247,7 @@ describe('tracking failures', () => {
 
     expect(messages).toEqual([
       ['🚨 1 new decode failures or invariant violations (check the logs)'],
-      ['🚨 2 new coins could not be tracked on Helius (check the logs)'],
+      ['🚨 Helius refused to track 2 more coins (check the logs)'],
     ]);
   });
 });
@@ -344,7 +360,7 @@ describe('when a check cannot be judged', () => {
 
 describe('credit budget with real timer drift', () => {
   test('fires when ticks land a little later than 30 seconds apart', () => {
-    const bytesPerMs = 0.9 / projectedFreeTierShare(1);
+    const bytesPerMs = 0.9 / projectedFreeTierShare(heliusCredits(1, 0));
     const observations: Observation[] = [];
     for (let t = 0; t <= 2 * BUDGET_WINDOW_MS; t += 30_002.7) {
       observations.push(healthy(t, { heliusBytes: bytesPerMs * t }));
@@ -354,7 +370,7 @@ describe('credit budget with real timer drift', () => {
       .flat()
       .filter((text) => text.includes('free credits'));
 
-    expect(fired).toEqual(['🚨 Helius traffic projects to 90% of the free credits this month']);
+    expect(fired).toEqual(['🚨 Helius usage projects to 90% of the free credits this month']);
   });
 
   test('keeps about an hour of samples, not the whole run', () => {
@@ -363,6 +379,6 @@ describe('credit budget with real timer drift', () => {
       state = evaluateWatchdog(state, healthy(t)).state;
     }
 
-    expect(state.byteSamples.length).toBeLessThanOrEqual(BUDGET_WINDOW_MS / 30_000 + 2);
+    expect(state.usageSamples.length).toBeLessThanOrEqual(BUDGET_WINDOW_MS / 30_000 + 2);
   });
 });

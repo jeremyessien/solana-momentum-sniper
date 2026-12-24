@@ -121,6 +121,12 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
   const flaggedMints = new Set<string>();
   let invariantViolations = 0;
   let trackCallFailures = 0;
+  let heliusCalls = 0;
+  const fetchAccounts: ReadAccounts = (addresses) => {
+    heliusCalls += 1;
+    return deps.fetchAccounts(addresses);
+  };
+  const heliusUsage = () => ({ heliusBytes: subscriptions.bytesReceived(), heliusCalls });
   const checkSnapshot = (event: Extract<CurveTrackerEvent, { type: 'snapshot' }>): void => {
     const { snapshot } = event;
     const reserve = checkReserveInvariant(snapshot.state, constants.value);
@@ -155,7 +161,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
   const tracker = createCurveTracker({
     clock,
     subscriptions,
-    fetchAccounts: deps.fetchAccounts,
+    fetchAccounts,
     emit: (event) => {
       if (event.type === 'snapshot') {
         if (event.snapshot.source === 'notification') lastNotificationAtMs = clock.monotonicMs();
@@ -203,7 +209,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
       {
         tracker: tracker.stats(),
         store: store.stats(),
-        heliusBytes: subscriptions.bytesReceived(),
+        ...heliusUsage(),
         invariantViolations,
       },
       'observer stats',
@@ -237,7 +243,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         tracking: tracker.stats().tracking,
         heliusDownSinceMs,
         pumpPortalDownSinceMs,
-        heliusBytes: subscriptions.bytesReceived(),
+        ...heliusUsage(),
         dataErrors: tracker.stats().decodeFailures + invariantViolations,
         trackingFailures: tracker.stats().subscribeFailures + trackCallFailures,
       });
@@ -251,7 +257,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
 
   const runDailySummary = async (): Promise<void> => {
     let from = clock.now();
-    let previous = { ...store.stats(), heliusBytes: subscriptions.bytesReceived() };
+    let previous = { ...store.stats(), ...heliusUsage() };
     while (!statsStop.signal.aborted) {
       try {
         await clock.sleep(msUntilNextUtcMidnight(clock.now()), { signal: statsStop.signal });
@@ -260,7 +266,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
       }
       const to = clock.now();
       store.flush();
-      const current = { ...store.stats(), heliusBytes: subscriptions.bytesReceived() };
+      const current = { ...store.stats(), ...heliusUsage() };
       deps.notify(
         formatDailySummary({
           from,
@@ -272,6 +278,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
             refused: current.snapshotsRefused - previous.snapshotsRefused,
           },
           heliusBytes: current.heliusBytes - previous.heliusBytes,
+          heliusCalls: current.heliusCalls - previous.heliusCalls,
         }),
       );
       from = to;

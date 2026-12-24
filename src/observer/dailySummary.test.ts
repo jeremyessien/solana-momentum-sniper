@@ -25,6 +25,7 @@ describe('formatDailySummary', () => {
         },
         snapshots: { written: 1_750_000, dropped: 0, refused: 2 },
         heliusBytes: 389_000 * 60 * 24,
+        heliusCalls: 13_500,
       }),
     ).toBe(
       [
@@ -33,7 +34,7 @@ describe('formatDailySummary', () => {
         'Migrated: 210 of our launches within the tracking window, 260 reported by PumpPortal in all',
         'Snapshots: 1,750,000 written, 0 dropped, 2 refused',
         'Feed gaps: helius 3× (2 min)',
-        'Helius: 560.2 MB, about 34% of the free credits if every day were like this',
+        'Helius: 560.2 MB streamed and 13,500 calls, 24,703 credits, about 74% of the free credits if every day were like this',
       ].join('\n'),
     );
   });
@@ -45,6 +46,7 @@ describe('formatDailySummary', () => {
       counts: { launchesByClass: {}, migratedWhileTracked: 0, migrationsReported: 0, gaps: [] },
       snapshots: { written: 0, dropped: 0, refused: 0 },
       heliusBytes: 0,
+      heliusCalls: 0,
     });
 
     expect(text).toContain('Launches: 0\n');

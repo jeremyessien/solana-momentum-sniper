@@ -5,6 +5,10 @@ export type ProcessLock = { readonly release: () => void };
 
 const ATTEMPTS = 8;
 
+// better-sqlite3 closes a connection once its object is garbage-collected, and the lock would go with it,
+// so held locks stay reachable from here until released.
+const held = new Set<Database.Database>();
+
 const pause = (ms: number): void => {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 };
@@ -24,7 +28,13 @@ export const acquireProcessLock = (path: string): Result<ProcessLock, string> =>
     }
     try {
       db.exec('BEGIN EXCLUSIVE');
-      return ok({ release: () => db.close() });
+      held.add(db);
+      return ok({
+        release: () => {
+          held.delete(db);
+          db.close();
+        },
+      });
     } catch (error) {
       db.close();
       if ((error as { code?: string }).code !== 'SQLITE_BUSY') {

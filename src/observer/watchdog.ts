@@ -4,9 +4,10 @@ export const FEED_DOWN_MS = 2 * 60_000;
 export const DATA_ERROR_REPEAT_MS = 60 * 60_000;
 export const BUDGET_WINDOW_MS = 60 * 60_000;
 export const BUDGET_ALARM_SHARE = 0.7;
-// Helius meters WebSocket traffic at 20 credits per MB; the free plan has 1M credits a month
-// (design note, 21 December 2026).
+// Helius meters WebSocket traffic at 20 credits per MB (2 per 0.1 MB) and ordinary RPC calls at 1
+// credit each; the free plan has 1M credits a month (helius.dev/docs/billing/credits, 24 Dec 2026).
 export const CREDITS_PER_MB = 20;
+export const CREDITS_PER_CALL = 1;
 export const FREE_CREDITS_PER_MONTH = 1_000_000;
 const MONTH_MS = 30 * 24 * 60 * 60_000;
 
@@ -19,6 +20,7 @@ export type Observation = {
   readonly heliusDownSinceMs: number | undefined;
   readonly pumpPortalDownSinceMs: number | undefined;
   readonly heliusBytes: number;
+  readonly heliusCalls: number;
   readonly dataErrors: number;
   readonly trackingFailures: number;
 };
@@ -33,7 +35,7 @@ export type WatchdogState = {
   readonly alarms: Readonly<Record<AlarmName, AlarmState>>;
   readonly launchWatch: Watch;
   readonly notificationWatch: Watch;
-  readonly byteSamples: readonly { readonly atMs: number; readonly bytes: number }[];
+  readonly usageSamples: readonly { readonly atMs: number; readonly credits: number }[];
   readonly dataErrors: Reported;
   readonly trackingFailures: Reported;
 };
@@ -53,13 +55,16 @@ export const initialWatchdogState: WatchdogState = {
   },
   launchWatch: WATCHING,
   notificationWatch: WATCHING,
-  byteSamples: [],
+  usageSamples: [],
   dataErrors: { count: 0, atMs: undefined },
   trackingFailures: { count: 0, atMs: undefined },
 };
 
-export const projectedFreeTierShare = (bytesPerMs: number): number =>
-  (bytesPerMs * MONTH_MS * CREDITS_PER_MB) / 1_000_000 / FREE_CREDITS_PER_MONTH;
+export const heliusCredits = (bytes: number, calls: number): number =>
+  (bytes / 1_000_000) * CREDITS_PER_MB + calls * CREDITS_PER_CALL;
+
+export const projectedFreeTierShare = (creditsPerMs: number): number =>
+  (creditsPerMs * MONTH_MS) / FREE_CREDITS_PER_MONTH;
 
 const minutes = (ms: number): number => Math.round(ms / 60_000);
 const percent = (share: number): string => `${Math.round(share * 100)}%`;
@@ -105,7 +110,8 @@ export const evaluateWatchdog = (
 ): { readonly state: WatchdogState; readonly messages: readonly string[] } => {
   const messages: string[] = [];
 
-  const withNew = [...state.byteSamples, { atMs: o.nowMs, bytes: o.heliusBytes }];
+  const credits = heliusCredits(o.heliusBytes, o.heliusCalls);
+  const withNew = [...state.usageSamples, { atMs: o.nowMs, credits }];
   let firstKept = 0;
   while (
     firstKept + 1 < withNew.length &&
@@ -113,12 +119,12 @@ export const evaluateWatchdog = (
   ) {
     firstKept += 1;
   }
-  const byteSamples = withNew.slice(firstKept);
-  const oldest = byteSamples[0];
+  const usageSamples = withNew.slice(firstKept);
+  const oldest = usageSamples[0];
   const windowMs = oldest === undefined ? 0 : o.nowMs - oldest.atMs;
   const share =
     oldest !== undefined && windowMs >= BUDGET_WINDOW_MS
-      ? projectedFreeTierShare((o.heliusBytes - oldest.bytes) / windowMs)
+      ? projectedFreeTierShare((credits - oldest.credits) / windowMs)
       : undefined;
 
   const launchWatch = nextWatch(state.launchWatch, o.pumpPortalDownSinceMs !== undefined, o.nowMs);
@@ -180,8 +186,8 @@ export const evaluateWatchdog = (
       status: share === undefined ? 'unsure' : statusOf(share > BUDGET_ALARM_SHARE, true),
       clearAfterMs: BUDGET_WINDOW_MS,
       raised: () =>
-        `Helius traffic projects to ${percent(share ?? 0)} of the free credits this month`,
-      cleared: `Helius traffic is back under ${percent(BUDGET_ALARM_SHARE)} of the free credits`,
+        `Helius usage projects to ${percent(share ?? 0)} of the free credits this month`,
+      cleared: `Helius usage is back under ${percent(BUDGET_ALARM_SHARE)} of the free credits`,
     },
   };
 
@@ -218,7 +224,7 @@ export const evaluateWatchdog = (
     state.trackingFailures,
     o.trackingFailures,
     o.nowMs,
-    (added) => `${added} new coins could not be tracked on Helius (check the logs)`,
+    (added) => `Helius refused to track ${added} more coins (check the logs)`,
     messages,
   );
 
@@ -227,7 +233,7 @@ export const evaluateWatchdog = (
       alarms,
       launchWatch,
       notificationWatch,
-      byteSamples,
+      usageSamples,
       dataErrors,
       trackingFailures,
     },

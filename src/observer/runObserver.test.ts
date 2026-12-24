@@ -440,6 +440,7 @@ describe('feed gaps', () => {
     expect(h.notified[0]).toContain('📊 Daily summary, 2026-12-24T00:00 to 2026-12-25T00:00 UTC');
     expect(h.notified[0]).toContain('Launches: 1 (standard 1)');
     expect(h.notified[0]).toContain('Snapshots: 2 written, 0 dropped, 0 refused');
+    expect(h.notified[0]).toContain('MB streamed and 1 call,');
   });
 
   test('a launch whose first snapshot is still buffered at midnight is counted with its class', async () => {
