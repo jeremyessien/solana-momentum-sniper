@@ -1,6 +1,7 @@
 export const NO_LAUNCHES_MS = 10 * 60_000;
 export const NO_NOTIFICATIONS_MS = 3 * 60_000;
 export const FEED_DOWN_MS = 2 * 60_000;
+export const ON_BATTERY_MS = 2 * 60_000;
 export const DATA_ERROR_REPEAT_MS = 60 * 60_000;
 export const BUDGET_WINDOW_MS = 60 * 60_000;
 export const BUDGET_ALARM_SHARE = 0.7;
@@ -20,6 +21,7 @@ export type Observation = {
   readonly lastNotificationAtMs: number | undefined;
   readonly blocks: number;
   readonly heliusDownSinceMs: number | undefined;
+  readonly onBatterySinceMs: number | undefined;
   readonly heliusBytes: number;
   readonly heliusCalls: number;
   readonly dataErrors: number;
@@ -27,7 +29,7 @@ export type Observation = {
   readonly unansweredRequestDrops: number;
 };
 
-type AlarmName = 'no_launches' | 'no_notifications' | 'helius_down' | 'budget';
+type AlarmName = 'no_launches' | 'no_notifications' | 'helius_down' | 'on_battery' | 'budget';
 
 type AlarmState = {
   readonly on: boolean;
@@ -58,6 +60,7 @@ export const initialWatchdogState: WatchdogState = {
     no_launches: OFF,
     no_notifications: OFF,
     helius_down: OFF,
+    on_battery: OFF,
     budget: OFF,
   },
   launchWatch: WATCHING,
@@ -185,6 +188,19 @@ export const evaluateWatchdog = (
       clearAfterMs: FEED_DOWN_MS,
       raised: () => `Helius connection down for ${minutes(downFor(o.heliusDownSinceMs))} min`,
       cleared: 'Helius connection is back',
+    },
+    // A laptop on battery sleeps when its lid closes, and a sleeping machine records nothing and
+    // can't send an alarm about it, so this warns while it still can.
+    on_battery: {
+      status: statusOf(
+        downFor(o.onBatterySinceMs) >= ON_BATTERY_MS,
+        o.onBatterySinceMs === undefined,
+      ),
+      badSinceMs: o.onBatterySinceMs,
+      clearAfterMs: 0,
+      raised: () =>
+        `running on battery power for ${minutes(downFor(o.onBatterySinceMs))} min; recording stops if the machine sleeps`,
+      cleared: 'back on mains power',
     },
     budget: {
       status: share === undefined ? 'unsure' : statusOf(share > BUDGET_ALARM_SHARE, true),
