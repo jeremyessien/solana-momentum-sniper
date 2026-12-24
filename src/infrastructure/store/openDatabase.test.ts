@@ -1,8 +1,9 @@
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, test } from 'vitest';
+import Database from 'better-sqlite3';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import { createLogger } from '../logger/logger.js';
 import { openDatabase } from './openDatabase.js';
 
@@ -18,6 +19,19 @@ afterEach(() => {
 });
 
 describe('openDatabase', () => {
+  test('a migration that fails closes the connection before the error is passed on', () => {
+    const migrationsDir = mkdtempSync(join(tmpdir(), 'moonscout-migrations-'));
+    dirs.push(migrationsDir);
+    writeFileSync(join(migrationsDir, '0001_broken.sql'), 'CREATE TABLE (;');
+    const close = vi.spyOn(Database.prototype, 'close');
+    try {
+      expect(() => openDatabase({ path: freshPath(), logger, migrationsDir })).toThrow();
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      close.mockRestore();
+    }
+  });
+
   test('a new file database gets incremental auto_vacuum and WAL, read back from SQLite', () => {
     const db = openDatabase({ path: freshPath(), logger });
 

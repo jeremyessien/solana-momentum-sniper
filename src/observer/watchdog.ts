@@ -252,7 +252,8 @@ export const evaluateWatchdog = (
     state.dataErrors,
     o.dataErrors,
     o.nowMs,
-    (added) => `${added} new decode failures or invariant violations (check the logs)`,
+    (added) =>
+      `${added} new data errors: decode failures, broken invariants or failed writes (check the logs)`,
     messages,
   );
   // A refused block is retried, and is never quiet in the meantime, so only this catches it.
