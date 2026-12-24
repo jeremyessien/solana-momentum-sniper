@@ -222,7 +222,11 @@ const gaps = db.prepare('SELECT dropped_at_ms, restored_at_ms FROM feed_gaps').a
 }[];
 
 const byClass: Record<string, number> = {};
-for (const { kind } of classOf.values()) byClass[kind] = (byClass[kind] ?? 0) + 1;
+// Only the curves in the create logs: recorded late launches are classified too, but separately.
+for (const curve of created.keys()) {
+  const kind = classOf.get(curve)?.kind ?? 'missing';
+  byClass[kind] = (byClass[kind] ?? 0) + 1;
+}
 const gap = gaps[0];
 const gapFrom = gap === undefined ? undefined : Number(gap.dropped_at_ms) - startMs;
 const gapTo =
