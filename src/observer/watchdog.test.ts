@@ -302,9 +302,13 @@ describe('data errors', () => {
     ]);
 
     expect(messages).toEqual([
-      ['🚨 2 new decode failures or invariant violations (check the logs)'],
+      [
+        '🚨 2 new data errors: decode failures, broken invariants or failed writes (check the logs)',
+      ],
       [],
-      ['🚨 4 new decode failures or invariant violations (check the logs)'],
+      [
+        '🚨 4 new data errors: decode failures, broken invariants or failed writes (check the logs)',
+      ],
       [],
     ]);
   });
@@ -352,7 +356,9 @@ describe('refused subscriptions', () => {
     ]);
 
     expect(messages).toEqual([
-      ['🚨 1 new decode failures or invariant violations (check the logs)'],
+      [
+        '🚨 1 new data errors: decode failures, broken invariants or failed writes (check the logs)',
+      ],
       ['🚨 Helius refused 2 more creation block subscriptions (check the logs)'],
     ]);
   });
