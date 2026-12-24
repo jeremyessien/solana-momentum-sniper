@@ -41,6 +41,6 @@ export const formatDailySummary = (input: SummaryInput): string => {
     `Migrated: ${number(counts.migratedWhileTracked)} within the tracking window`,
     `Snapshots: ${number(snapshots.written)} written, ${number(snapshots.dropped)} dropped, ${number(snapshots.refused)} refused`,
     `Feed gaps: ${gaps}`,
-    `Helius: ${(input.heliusBytes / 1_000_000).toFixed(1)} MB streamed and ${number(input.heliusCalls)} ${input.heliusCalls === 1 ? 'call' : 'calls'}, ${number(Math.round(credits))} credits, about ${Math.round(share * 100)}% of the free credits if every day were like this`,
+    `Helius: ${(input.heliusBytes / 1_000_000).toFixed(1)} MB streamed and ${number(input.heliusCalls)} ${input.heliusCalls === 1 ? 'call or connection' : 'calls or connections'}, ${number(Math.round(credits))} credits, about ${Math.round(share * 100)}% of the free credits if every day were like this`,
   ].join('\n');
 };

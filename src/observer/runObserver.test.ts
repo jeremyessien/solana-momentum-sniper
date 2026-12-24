@@ -557,6 +557,57 @@ describe('feed gaps', () => {
     ]);
   });
 
+  test('a feed that drops each time soon after it opens still raises the down alarm', async () => {
+    const h = setup();
+    await settle();
+    for (const backoffMs of [1_000, 2_000, 4_000, 8_000, ...Array<number>(13).fill(10_000)]) {
+      h.rpcSockets.at(-1)?.close();
+      await settle();
+      h.advance(backoffMs);
+      await h.release(backoffMs);
+      await settle();
+    }
+    h.rpcSockets.at(-1)?.close();
+    await settle();
+    await h.release(WATCHDOG_INTERVAL_MS);
+    await h.stop();
+
+    expect(h.notified.filter((m) => m.includes('connection down'))).toEqual([
+      '🚨 Helius connection down for 2 min',
+    ]);
+  });
+
+  // Each check falls as the feed drops, so it sees how long the outage is counted as running.
+  const flapping = async (upMs: number, backoffs: number[]) => {
+    const h = setup();
+    await settle();
+    for (const backoffMs of backoffs) {
+      h.rpcSockets.at(-1)?.close();
+      await settle();
+      await h.release(WATCHDOG_INTERVAL_MS);
+      h.advance(backoffMs);
+      await h.release(backoffMs);
+      await settle();
+      h.advance(upMs);
+    }
+    h.rpcSockets.at(-1)?.close();
+    await settle();
+    await h.release(WATCHDOG_INTERVAL_MS);
+    await h.stop();
+    return h.notified.filter((m) => m.includes('connection down'));
+  };
+
+  test('a feed up for just under 30 s each time is one outage', async () => {
+    expect(await flapping(29_999, [1_000, 2_000, 4_000, 8_000, 10_000])).toEqual([
+      '🚨 Helius connection down for 2 min',
+    ]);
+  });
+
+  test('a feed that stays up 30 s starts a new outage when it drops again', async () => {
+    // Up 30 s counts as stable, so the backoff starts again at 1 s each time.
+    expect(await flapping(30_000, [1_000, 1_000, 1_000, 1_000, 1_000])).toEqual([]);
+  });
+
   test('each daily summary counts only the Helius calls of its own day', async () => {
     const h = setup();
     await settle();
@@ -569,8 +620,9 @@ describe('feed gaps', () => {
     await h.stop();
 
     expect(h.notified).toHaveLength(2);
-    expect(h.notified[0]).toContain('MB streamed and 1 call,');
-    expect(h.notified[1]).toContain('MB streamed and 0 calls,');
+    // The first day has the slot read and the socket opened at start.
+    expect(h.notified[0]).toContain('MB streamed and 2 calls or connections,');
+    expect(h.notified[1]).toContain('MB streamed and 0 calls or connections,');
   });
 
   test('at midnight UTC the day is summarised through notify', async () => {
@@ -588,7 +640,7 @@ describe('feed gaps', () => {
     expect(h.notified[0]).toContain('📊 Daily summary, 2026-12-24T00:00 to 2026-12-25T00:00 UTC');
     expect(h.notified[0]).toContain('Launches: 2 (created 1, late 1)');
     expect(h.notified[0]).toContain('Snapshots: 2 written, 0 dropped, 0 refused');
-    expect(h.notified[0]).toContain('MB streamed and 1 call,');
+    expect(h.notified[0]).toContain('MB streamed and 2 calls or connections,');
   });
 
   test('the next summary covers only the next day', async () => {

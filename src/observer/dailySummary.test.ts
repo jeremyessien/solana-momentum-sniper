@@ -33,7 +33,7 @@ describe('formatDailySummary', () => {
         'Migrated: 210 within the tracking window',
         'Snapshots: 1,750,000 written, 0 dropped, 2 refused',
         'Feed gaps: helius 3× (2 min)',
-        'Helius: 560.2 MB streamed and 13,500 calls, 24,703 credits, about 74% of the free credits if every day were like this',
+        'Helius: 560.2 MB streamed and 13,500 calls or connections, 24,703 credits, about 74% of the free credits if every day were like this',
       ].join('\n'),
     );
   });
