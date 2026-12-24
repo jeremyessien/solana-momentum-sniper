@@ -17,6 +17,11 @@ export type CurveStoreStats = {
   readonly snapshotsWritten: number;
   readonly snapshotsDropped: number;
   readonly snapshotsRefused: number;
+  readonly snapshotsDuplicate: number;
+  // Writes that failed in the database; each is logged.
+  readonly writeFailures: number;
+  readonly writesAfterEnd: number;
+  readonly endsWithoutLaunch: number;
 };
 
 export type PeriodCounts = {
@@ -33,6 +38,8 @@ export type BlockGapReason = 'refused' | 'resubscribing';
 
 export type CrashedSessionsClosed = { readonly sessions: number; readonly launches: number };
 
+// Record methods never throw for a database error: they log it and count it in writeFailures, since
+// a caller could do nothing else with it. Writing without a session is a bug, and still throws.
 export type CurveStore = {
   // Closes any earlier session left open by a crash before opening a new one.
   readonly startSession: () => CrashedSessionsClosed;
@@ -234,10 +241,32 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
   let snapshotsWritten = 0;
   let snapshotsDropped = 0;
   let snapshotsRefused = 0;
+  let snapshotsDuplicate = 0;
+  let writeFailures = 0;
+  let writesAfterEnd = 0;
+  let endsWithoutLaunch = 0;
+  let ended = false;
 
   const requireSession = (): bigint => {
     if (sessionId === undefined) throw new Error('curve store: no session started');
     return sessionId;
+  };
+
+  // Once the session has ended its counts are written, so a late row would sit outside them.
+  const open = (what: string): boolean => {
+    if (!ended) return true;
+    writesAfterEnd += 1;
+    if (writesAfterEnd === 1) logger.warn({ what }, 'write after the session ended; not recorded');
+    return false;
+  };
+
+  const guarded = (what: string, write: () => void): void => {
+    try {
+      write();
+    } catch (err) {
+      writeFailures += 1;
+      logger.error({ err, what }, 'store write failed');
+    }
   };
 
   const flush = (): void => {
@@ -248,6 +277,7 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
       const { inserted, describedNow } = writeBatch(batch);
       for (const launch of describedNow) launch.described = true;
       snapshotsWritten += inserted;
+      snapshotsDuplicate += batch.length - inserted;
       buffer = [];
       failedAttempts = 0;
     } catch (err) {
@@ -289,51 +319,80 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
         snapshotsRefused,
         id,
       );
+      ended = true;
     },
     recordLaunch: (launch) => {
-      insertLaunch.run(
-        launch.curveAddress,
-        launch.internalId,
-        launch.creatorWallet,
-        launch.detectedAt.getTime(),
-        requireSession(),
-        launch.detection,
-        launch.creationSlot,
-      );
-      const row = launchIdOf.get(launch.curveAddress) as { id: bigint };
-      launches.set(launch.curveAddress, { id: row.id, described: false });
+      const session = requireSession();
+      if (!open('launch')) return;
+      guarded('launch', () => {
+        insertLaunch.run(
+          launch.curveAddress,
+          launch.internalId,
+          launch.creatorWallet,
+          launch.detectedAt.getTime(),
+          session,
+          launch.detection,
+          launch.creationSlot,
+        );
+        const row = launchIdOf.get(launch.curveAddress) as { id: bigint };
+        launches.set(launch.curveAddress, { id: row.id, described: false });
+      });
     },
     recordSnapshot: (snapshot) => {
+      if (!open('snapshot')) return;
       const launch = launches.get(snapshot.curveAddress);
       if (launch === undefined) return refuse(snapshot, 'no launch recorded for this curve');
       if (!fitsColumns(snapshot)) return refuse(snapshot, 'value outside 64-bit range');
       buffer.push({ launch, snapshot });
       if (buffer.length >= MAX_BATCH_ROWS && failedAttempts === 0) flush();
     },
-    recordTrackingEnded: (ended) => {
-      launches.delete(ended.curveAddress);
-      endLaunch.run(
-        ended.endedAt.getTime(),
-        ended.reason,
-        ended.snapshots,
-        ended.decodeFailures,
-        ended.curveAddress,
-      );
+    recordTrackingEnded: (trackingEnded) => {
+      requireSession();
+      if (!open('tracking ended')) return;
+      launches.delete(trackingEnded.curveAddress);
+      guarded('tracking ended', () => {
+        const { changes } = endLaunch.run(
+          trackingEnded.endedAt.getTime(),
+          trackingEnded.reason,
+          trackingEnded.snapshots,
+          trackingEnded.decodeFailures,
+          trackingEnded.curveAddress,
+        );
+        if (changes === 0) {
+          endsWithoutLaunch += 1;
+          logger.warn(
+            { curveAddress: trackingEnded.curveAddress, reason: trackingEnded.reason },
+            'tracking ended for a curve with no launch row',
+          );
+        }
+      });
     },
     recordFeedDropped: (feed, at) => {
-      openFeedGap.run(requireSession(), feed, at.getTime());
+      const session = requireSession();
+      if (!open('feed dropped')) return;
+      guarded('feed dropped', () => openFeedGap.run(session, feed, at.getTime()));
     },
     recordFeedRestored: (feed, at) => {
-      closeFeedGap.run(at.getTime(), requireSession(), feed);
+      const session = requireSession();
+      if (!open('feed restored')) return;
+      guarded('feed restored', () => closeFeedGap.run(at.getTime(), session, feed));
     },
     recordFeedPaused: (feed, from, to) => {
-      insertClosedFeedGap.run(requireSession(), feed, from.getTime(), to.getTime());
+      const session = requireSession();
+      if (!open('feed paused')) return;
+      guarded('feed paused', () =>
+        insertClosedFeedGap.run(session, feed, from.getTime(), to.getTime()),
+      );
     },
     recordBlocksWaiting: (blocks, reason, at) => {
-      openBlockGaps(requireSession(), blocks, reason, at.getTime());
+      const session = requireSession();
+      if (!open('blocks waiting')) return;
+      guarded('blocks waiting', () => openBlockGaps(session, blocks, reason, at.getTime()));
     },
     recordBlockConfirmed: (block, at) => {
-      closeBlockGap.run(at.getTime(), requireSession(), block);
+      const session = requireSession();
+      if (!open('block confirmed')) return;
+      guarded('block confirmed', () => closeBlockGap.run(at.getTime(), session, block));
     },
     flush,
     start: async (signal) => {
@@ -354,6 +413,10 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
       snapshotsWritten,
       snapshotsDropped,
       snapshotsRefused,
+      snapshotsDuplicate,
+      writeFailures,
+      writesAfterEnd,
+      endsWithoutLaunch,
     }),
     countPeriod: (from, to) => {
       const range = [from.getTime(), to.getTime()] as const;

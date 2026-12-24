@@ -247,12 +247,55 @@ describe('sessions', () => {
     });
   });
 
-  test('writing before a session is started is refused', () => {
+  test('writing before a session is started is refused, by every write', () => {
     const h = setup();
+    const f = fixture('standard_traded');
+    const writes = [
+      () => h.store.recordLaunch(launchOf(f)),
+      () => h.store.recordTrackingEnded(endedOf(f)),
+      () => h.store.recordFeedDropped('helius', new Date(T0)),
+      () => h.store.recordFeedRestored('helius', new Date(T0)),
+      () => h.store.recordFeedPaused('helius', new Date(T0), new Date(T0 + 1_000)),
+      () => h.store.recordBlocksWaiting([1n], 'refused', new Date(T0)),
+      () => h.store.recordBlockConfirmed(1n, new Date(T0)),
+    ];
+    for (const write of writes) expect(write).toThrow('no session started');
+  });
 
-    expect(() => h.store.recordLaunch(launchOf(fixture('standard_traded')))).toThrow(
-      'no session started',
-    );
+  test('after the session ends, nothing more is written, and each late write is counted', () => {
+    const h = started();
+    const f = h.tracked('standard_traded');
+    h.store.endSession('shutdown');
+    h.store.recordSnapshot(snapshotOf(f, 1n));
+    h.store.flush();
+    h.store.recordLaunch(launchOf(fixture('mayhem_live')));
+    h.store.recordTrackingEnded(endedOf(f));
+    h.store.recordFeedDropped('helius', new Date(T0));
+    h.store.recordFeedPaused('helius', new Date(T0), new Date(T0 + 1_000));
+    h.store.recordBlocksWaiting([1n], 'refused', new Date(T0));
+    h.store.recordBlockConfirmed(1n, new Date(T0));
+    h.store.recordFeedRestored('helius', new Date(T0));
+
+    expect(h.store.stats()).toMatchObject({ writesAfterEnd: 8, buffered: 0 });
+    expect(h.count('curve_snapshots')).toBe(0n);
+    expect(h.count('launches')).toBe(1n);
+    expect(h.launchRow(f.curveAddress)).toMatchObject({ ended_at_ms: null });
+    expect(h.count('feed_gaps')).toBe(0n);
+    expect(h.count('block_gaps')).toBe(0n);
+    expect(h.logLines.filter((l) => l.includes('write after the session ended'))).toHaveLength(1);
+  });
+
+  test('a gap row that fails to write is logged and counted, not thrown', () => {
+    const h = started();
+    h.db.exec('DROP TABLE feed_gaps');
+    h.store.recordFeedDropped('helius', new Date(T0));
+    h.store.recordFeedRestored('helius', new Date(T0));
+    h.store.recordFeedPaused('helius', new Date(T0), new Date(T0 + 1_000));
+    h.db.exec('DROP TABLE block_gaps');
+    h.store.recordBlocksWaiting([1n], 'refused', new Date(T0));
+    h.store.recordBlockConfirmed(1n, new Date(T0));
+
+    expect(h.store.stats().writeFailures).toBe(5);
   });
 
   test('a second session on the same store is refused', () => {
@@ -408,6 +451,7 @@ describe('snapshots', () => {
     expect(h.count('curve_snapshots')).toBe(2n);
     expect(h.store.stats()).toMatchObject({
       snapshotsWritten: 2,
+      snapshotsDuplicate: 1,
       buffered: 0,
       snapshotsDropped: 0,
     });
@@ -646,6 +690,28 @@ describe('launches', () => {
       snapshots_emitted: 42n,
       decode_failures: 1n,
     });
+  });
+
+  test('an end for a curve with no launch row is counted and logged', () => {
+    const h = started();
+    h.store.recordTrackingEnded(endedOf(fixture('standard_traded')));
+
+    expect(h.store.stats().endsWithoutLaunch).toBe(1);
+    expect(
+      h.logLines.some((l) => l.includes('tracking ended for a curve with no launch row')),
+    ).toBe(true);
+  });
+
+  test('a launch that fails to write is logged and counted, not thrown, and its snapshots refused', () => {
+    const h = started();
+    h.db.exec(`CREATE TRIGGER fail_launches BEFORE INSERT ON launches
+               BEGIN SELECT RAISE(ABORT, 'disk on fire'); END`);
+    const f = fixture('standard_traded');
+    h.store.recordLaunch(launchOf(f));
+    h.store.recordSnapshot(snapshotOf(f, 1n));
+
+    expect(h.store.stats()).toMatchObject({ writeFailures: 1, snapshotsRefused: 1, buffered: 0 });
+    expect(h.logLines.some((l) => l.includes('store write failed'))).toBe(true);
   });
 
   test('a curve tracked again after a restart keeps its row and adds up its counts', () => {

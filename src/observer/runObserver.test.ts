@@ -440,7 +440,24 @@ describe('a normal run', () => {
 });
 
 describe('feed gaps', () => {
-  test('a gap row that fails to write is logged and counted, and the block is still read back', async () => {
+  test('snapshots the store has to drop raise the data error alarm', async () => {
+    const h = setup();
+    await settle();
+    h.exec(`CREATE TRIGGER fail_snapshots BEFORE INSERT ON curve_snapshots
+            BEGIN SELECT RAISE(ABORT, 'disk on fire'); END`);
+    h.notify(curveA, CREATED, accountOf(curveA, CREATED));
+    await h.release(1_000);
+    await h.release(1_000);
+    h.advance(WATCHDOG_INTERVAL_MS);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    await h.stop();
+
+    expect(h.notified.filter((m) => m.includes('data errors'))).toEqual([
+      '🚨 1 new data errors: decode failures, broken invariants or failed writes (check the logs)',
+    ]);
+  });
+
+  test('a gap row that fails to write is logged, counted and alarmed, and the block is still read back', async () => {
     const h = setup();
     await settle();
     h.notify(curveA, CREATED, accountOf(curveA, CREATED));
@@ -456,14 +473,24 @@ describe('feed gaps', () => {
     );
     await h.release(1_000);
     await h.release(STATS_INTERVAL_MS);
+    h.advance(WATCHDOG_INTERVAL_MS);
+    await h.release(WATCHDOG_INTERVAL_MS);
     await h.stop();
 
     expect(
       h.rows("SELECT slot, real_token_reserves FROM curve_snapshots WHERE source = 'backfill'"),
     ).toEqual([{ slot: CREATED + 300n, real_token_reserves: 7n }]);
-    expect(h.logLines.some((line) => line.includes('gap row not recorded'))).toBe(true);
+    expect(h.logLines.some((line) => line.includes('store write failed'))).toBe(true);
     const stats = h.logLines.filter((line) => line.includes('"msg":"observer stats"')).at(-1);
-    expect(stats).toMatch(/"gapWriteFailures":[1-9]/);
+    expect(stats).toMatch(/"writeFailures":[1-9]/);
+    const counts = JSON.parse(stats ?? '{}') as {
+      store: { writeFailures: number };
+      invariantViolations: number;
+    };
+    // The faked account also breaks an invariant, so the alarm counts both.
+    expect(h.notified.filter((m) => m.includes('data errors'))).toEqual([
+      `🚨 ${counts.store.writeFailures + counts.invariantViolations} new data errors: decode failures, broken invariants or failed writes (check the logs)`,
+    ]);
   });
 
   test('a Helius drop is recorded, and tracked curves are read back once their block is subscribed again', async () => {

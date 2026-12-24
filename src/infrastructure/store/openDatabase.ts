@@ -12,14 +12,23 @@ export const openDatabase = (deps: {
   readonly migrationsDir?: string;
 }): Database.Database => {
   const db = new Database(deps.path);
-  // auto_vacuum only takes effect if set before WAL mode and before any table exists.
-  db.pragma('auto_vacuum = INCREMENTAL');
-  db.pragma('journal_mode = WAL');
-  db.pragma('synchronous = NORMAL');
-  db.pragma('busy_timeout = 5000');
-  db.pragma('foreign_keys = ON');
-  db.pragma('cache_size = -20000');
-  db.defaultSafeIntegers(true);
-  applyMigrations({ db, migrationsDir: deps.migrationsDir ?? MIGRATIONS_DIR, logger: deps.logger });
+  try {
+    // auto_vacuum only takes effect if set before WAL mode and before any table exists.
+    db.pragma('auto_vacuum = INCREMENTAL');
+    db.pragma('journal_mode = WAL');
+    db.pragma('synchronous = NORMAL');
+    db.pragma('busy_timeout = 5000');
+    db.pragma('foreign_keys = ON');
+    db.pragma('cache_size = -20000');
+    db.defaultSafeIntegers(true);
+    applyMigrations({
+      db,
+      migrationsDir: deps.migrationsDir ?? MIGRATIONS_DIR,
+      logger: deps.logger,
+    });
+  } catch (err) {
+    db.close();
+    throw err;
+  }
   return db;
 };

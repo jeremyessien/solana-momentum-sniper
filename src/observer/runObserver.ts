@@ -415,7 +415,12 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         pauses,
         onBatterySinceMs,
         ...heliusUsage(),
-        dataErrors: tracker.stats().decodeFailures + invariantViolations,
+        dataErrors:
+          tracker.stats().decodeFailures +
+          tracker.stats().consumerFailures +
+          invariantViolations +
+          store.stats().writeFailures +
+          store.stats().snapshotsDropped,
         refusedSubscriptions,
         unansweredRequestDrops: subscriptions.unansweredRequestDrops(),
       });
