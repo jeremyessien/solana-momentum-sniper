@@ -18,7 +18,7 @@ import {
   type ProgramSubscriptionEvent,
   STABLE_CONNECTION_MS,
 } from '../infrastructure/solana/programSubscriptionConnection.js';
-import { createCurveStore } from '../infrastructure/store/curveStore.js';
+import { createCurveStore, type PeriodCounts } from '../infrastructure/store/curveStore.js';
 import type { LaunchConstants } from '../shared/launchConstants.js';
 import { err, ok, type Result } from '../shared/result.js';
 import { formatDailySummary, msUntilNextUtcMidnight } from './dailySummary.js';
@@ -160,17 +160,6 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
   const flaggedCurves = new Set<string>();
   let invariantViolations = 0;
   let refusedSubscriptions = 0;
-  let gapWriteFailures = 0;
-  // Gap rows are bookkeeping for later analysis. A failed write is logged and counted, never thrown:
-  // these run inside socket handlers, where a throw would drop a frame or end the process.
-  const recordGap = (what: string, write: () => void): void => {
-    try {
-      write();
-    } catch (err) {
-      gapWriteFailures += 1;
-      logger.error({ err, what }, 'gap row not recorded');
-    }
-  };
   let heliusCalls = 0;
   const fetchAccounts: ReadAccounts = (addresses) => {
     heliusCalls += 1;
@@ -212,18 +201,14 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         return;
       case 'subscribed':
         tracker.handleBlockSubscribed(event.key);
-        recordGap('block confirmed', () => store.recordBlockConfirmed(event.key, clock.now()));
+        store.recordBlockConfirmed(event.key, clock.now());
         return;
       case 'resubscribed':
-        recordGap('blocks resubscribing', () =>
-          store.recordBlocksWaiting(event.keys, 'resubscribing', clock.now()),
-        );
+        store.recordBlocksWaiting(event.keys, 'resubscribing', clock.now());
         return;
       case 'subscribe_failed':
         refusedSubscriptions += 1;
-        recordGap('block refused', () =>
-          store.recordBlocksWaiting([event.key], 'refused', clock.now()),
-        );
+        store.recordBlocksWaiting([event.key], 'refused', clock.now());
         logger.warn(
           { block: event.key.toString(), reason: event.reason },
           'creation block subscription refused',
@@ -250,7 +235,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
       unheardSinceWake = undefined;
       const from = wake !== undefined && nowMs - wake.atMs < PAUSE_LATE_MS ? wake.at : at;
       openGapFrom = from;
-      recordGap('feed dropped', () => store.recordFeedDropped('helius', from));
+      store.recordFeedDropped('helius', from);
     },
     onRestored: (at) => {
       if (heliusDownSinceMs !== undefined) {
@@ -262,7 +247,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         closedOutages.push({ fromMs: openGapFrom.getTime(), toMs: at.getTime() });
       }
       openGapFrom = undefined;
-      recordGap('feed restored', () => store.recordFeedRestored('helius', at));
+      store.recordFeedRestored('helius', at);
     },
     ...(deps.connectRpc === undefined ? {} : { connect: deps.connectRpc }),
   });
@@ -314,7 +299,6 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         ...heliusUsage(),
         invariantViolations,
         refusedSubscriptions,
-        gapWriteFailures,
         failedUnsubscribes: subscriptions.failedUnsubscribes(),
         socketsOpened: subscriptions.socketsOpened(),
         unansweredRequestDrops: subscriptions.unansweredRequestDrops(),
@@ -372,9 +356,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
       { fromMs: nowAt.getTime() - pausedMs, toMs: nowAt.getTime() },
       covered,
     )) {
-      recordGap('pause', () =>
-        store.recordFeedPaused('helius', new Date(part.fromMs), new Date(part.toMs)),
-      );
+      store.recordFeedPaused('helius', new Date(part.fromMs), new Date(part.toMs));
     }
     unheardSinceWake = { atMs: nowMs, at: nowAt };
     pauses = [...pauses, { endedAtMs: nowMs, lengthMs: pausedMs }].slice(-MAX_PAUSES_KEPT);
@@ -449,11 +431,20 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
       const to = clock.now();
       store.flush();
       const current = usageNow();
+      let counts: PeriodCounts;
+      try {
+        counts = store.countPeriod(from, to);
+      } catch (err) {
+        // A summary isn't worth stopping the recording for. The next one covers this day as well.
+        logger.error({ err }, 'daily summary could not be counted');
+        deps.notify('⚠️ the daily summary could not be counted (check the logs)');
+        continue;
+      }
       deps.notify(
         formatDailySummary({
           from,
           to,
-          counts: store.countPeriod(from, to),
+          counts,
           snapshots: {
             written: current.snapshotsWritten - previous.snapshotsWritten,
             dropped: current.snapshotsDropped - previous.snapshotsDropped,

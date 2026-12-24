@@ -439,6 +439,18 @@ describe('snapshots', () => {
     expect(h.store.stats().snapshotsRefused).toBe(1);
   });
 
+  test('a curve refused again and again is logged once until its tracking ends', () => {
+    const h = started();
+    const f = fixture('standard_traded');
+    h.store.recordSnapshot(snapshotOf(f, 1n));
+    h.store.recordSnapshot(snapshotOf(f, 2n));
+    h.store.recordTrackingEnded(endedOf(f));
+    h.store.recordSnapshot(snapshotOf(f, 3n));
+
+    expect(h.store.stats().snapshotsRefused).toBe(3);
+    expect(h.logLines.filter((l) => l.includes('snapshot refused'))).toHaveLength(2);
+  });
+
   test('the same slot twice is stored once, without failing the rest of the batch', () => {
     const h = started();
     const f = h.tracked('standard_traded');

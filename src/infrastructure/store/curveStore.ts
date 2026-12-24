@@ -293,8 +293,13 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
     }
   };
 
+  // A curve whose launch failed to write is refused on every snapshot until tracking ends, so only
+  // its first refusal is logged.
+  const refusedCurves = new Set<string>();
   const refuse = (snapshot: CurveSnapshotObserved, reason: string): void => {
     snapshotsRefused += 1;
+    if (refusedCurves.has(snapshot.curveAddress)) return;
+    refusedCurves.add(snapshot.curveAddress);
     logger.warn({ curveAddress: snapshot.curveAddress, reason }, 'snapshot refused');
   };
 
@@ -350,6 +355,7 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
       requireSession();
       if (!open('tracking ended')) return;
       launches.delete(trackingEnded.curveAddress);
+      refusedCurves.delete(trackingEnded.curveAddress);
       guarded('tracking ended', () => {
         const { changes } = endLaunch.run(
           trackingEnded.endedAt.getTime(),

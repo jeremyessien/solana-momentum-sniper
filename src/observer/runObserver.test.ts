@@ -887,6 +887,33 @@ describe('feed gaps', () => {
     expect(h.notified[0]).toContain('MB streamed and 2 calls or connections,');
   });
 
+  test('a summary that cannot be counted is reported, and the observer keeps running', async () => {
+    const h = setup();
+    await settle();
+    h.exec('DROP TABLE feed_gaps');
+    h.advance(DAY_MS);
+    await h.release(DAY_MS);
+    h.notify(curveA, CREATED, accountOf(curveA, CREATED));
+    await settle();
+    const outcome = await h.stop();
+
+    expect(h.notified).toEqual(['⚠️ the daily summary could not be counted (check the logs)']);
+    expect(outcome).toEqual({ kind: 'stopped', reason: 'signal' });
+    expect(h.rows('SELECT count(*) AS n FROM curve_snapshots')).toEqual([{ n: 1n }]);
+  });
+
+  test('a normal shutdown writes nothing after the session ends', async () => {
+    const h = setup();
+    await settle();
+    h.notify(curveA, CREATED, accountOf(curveA, CREATED));
+    h.rpcSockets[0]?.close();
+    await settle();
+    await h.stop();
+
+    expect(h.logLines.some((l) => l.includes('write after the session ended'))).toBe(false);
+    expect(h.rows('SELECT end_reason FROM launches')).toEqual([{ end_reason: 'stopped' }]);
+  });
+
   test('the next summary covers only the next day', async () => {
     const h = setup();
     await settle();
