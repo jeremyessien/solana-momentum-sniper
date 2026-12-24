@@ -11,6 +11,7 @@ type FeedSample = {
     readonly mint?: string;
     readonly signature?: string;
     readonly traderPublicKey?: string;
+    readonly is_mayhem_mode?: boolean;
   };
   readonly reference: { readonly curveComplete?: boolean | null };
 };
@@ -61,6 +62,7 @@ describe('routePumpPortalFrame on real frames from one shared socket', () => {
         mint,
         creatorWallet: frame.traderPublicKey,
         detectedAt: receivedAt,
+        isMayhemMode: frame.is_mayhem_mode,
       },
     });
   });

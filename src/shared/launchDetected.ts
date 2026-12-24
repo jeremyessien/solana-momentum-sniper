@@ -3,4 +3,5 @@ export type LaunchDetected = {
   readonly mint: string;
   readonly creatorWallet: string;
   readonly detectedAt: Date;
+  readonly isMayhemMode?: boolean;
 };

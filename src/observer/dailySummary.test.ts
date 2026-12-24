@@ -26,11 +26,13 @@ describe('formatDailySummary', () => {
         snapshots: { written: 1_750_000, dropped: 0, refused: 2 },
         heliusBytes: 389_000 * 60 * 24,
         heliusCalls: 13_500,
+        mayhemSkipped: 17_500,
       }),
     ).toBe(
       [
         '📊 Daily summary, 2026-12-24T00:00 to 2026-12-25T00:00 UTC',
         'Launches: 23,912 (mayhem 17,000, non_sol_quote 900, standard 6,000, unknown 12)',
+        'Mayhem launches skipped: 17,500',
         'Migrated: 210 of our launches within the tracking window, 260 reported by PumpPortal in all',
         'Snapshots: 1,750,000 written, 0 dropped, 2 refused',
         'Feed gaps: helius 3× (2 min)',
@@ -47,6 +49,7 @@ describe('formatDailySummary', () => {
       snapshots: { written: 0, dropped: 0, refused: 0 },
       heliusBytes: 0,
       heliusCalls: 0,
+      mayhemSkipped: 0,
     });
 
     expect(text).toContain('Launches: 0\n');

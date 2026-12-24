@@ -68,8 +68,15 @@ const feedSamples = readFixture<readonly { kind: string; frame: Record<string, u
 const createTemplate = feedSamples.find((s) => s.kind === 'pumpCreate')?.frame ?? {};
 const migrationTemplate = feedSamples.find((s) => s.kind === 'pumpMigration')?.frame ?? {};
 
-const createFrameFor = (c: CurveFixture): string =>
-  JSON.stringify({ ...createTemplate, mint: c.mint, bondingCurveKey: c.curveAddress });
+const createFrameFor = (c: CurveFixture, isMayhemMode?: boolean): string => {
+  const { is_mayhem_mode: _, ...withoutFlag } = createTemplate;
+  return JSON.stringify({
+    ...withoutFlag,
+    mint: c.mint,
+    bondingCurveKey: c.curveAddress,
+    ...(isMayhemMode !== undefined && { is_mayhem_mode: isMayhemMode }),
+  });
+};
 
 const T0 = Date.UTC(2026, 11, 24);
 const DAY_MS = 24 * 60 * 60_000;
@@ -128,7 +135,9 @@ const setup = (options: { globalData?: string; failGlobalReads?: number } = {}) 
   ]);
   let readSlot = 100n;
   let globalFailuresLeft = options.failGlobalReads ?? 0;
+  const readAddresses: string[] = [];
   const fetchAccounts = async (addresses: readonly string[]) => {
+    readAddresses.push(...addresses);
     if (addresses.includes(PUMP_GLOBAL_ADDRESS) && globalFailuresLeft > 0) {
       globalFailuresLeft -= 1;
       throw new Error('rpc timed out');
@@ -252,6 +261,7 @@ const setup = (options: { globalData?: string; failGlobalReads?: number } = {}) 
       return running;
     },
     rows: (sql: string) => db.prepare(sql).all(),
+    readAddresses: () => readAddresses,
   };
 };
 
@@ -361,6 +371,28 @@ describe('a normal run', () => {
     expect(h.logLines.filter((line) => line.includes('breaks an invariant'))).toHaveLength(1);
     expect(h.logLines.find((line) => line.includes('"msg":"observer stats"'))).toContain(
       '"invariantViolations":2',
+    );
+  });
+});
+
+describe('Mayhem launches', () => {
+  test('a launch flagged Mayhem is counted and never recorded, subscribed or read', async () => {
+    const h = setup();
+    await settle();
+    h.frame(createFrameFor(mayhem, true));
+    h.frame(createFrameFor(standard, false));
+    await settle();
+    await h.release(1_000);
+    await h.stop();
+
+    expect(h.rows('SELECT mint FROM launches')).toEqual([{ mint: standard.mint }]);
+    const subscribed = h.rpcSockets.flatMap((s) =>
+      s.requests.filter((r) => r.method === 'accountSubscribe').map((r) => r.params[0]),
+    );
+    expect(subscribed).toEqual([standard.curveAddress]);
+    expect(h.readAddresses()).not.toContain(mayhem.curveAddress);
+    expect(h.logLines.find((line) => line.includes('"msg":"observer stats"'))).toContain(
+      '"mayhemSkipped":1',
     );
   });
 });
@@ -478,6 +510,7 @@ describe('feed gaps', () => {
     const h = setup();
     await settle();
     h.frame(createFrameFor(standard));
+    h.frame(createFrameFor(mayhem, true));
     await settle();
     await h.release(1_000);
     h.advance(DAY_MS);
@@ -487,6 +520,8 @@ describe('feed gaps', () => {
     await h.stop();
 
     expect(h.notified).toHaveLength(2);
+    expect(h.notified[0]).toContain('Mayhem launches skipped: 1\n');
+    expect(h.notified[1]).toContain('Mayhem launches skipped: 0\n');
     expect(h.notified[1]).toContain('2026-12-25T00:00 to 2026-12-26T00:00 UTC');
     expect(h.notified[1]).toContain('Launches: 0\n');
     expect(h.notified[1]).toContain('Snapshots: 0 written');

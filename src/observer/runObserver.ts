@@ -27,6 +27,9 @@ import { evaluateWatchdog, initialWatchdogState, type WatchdogState } from './wa
 export const MAX_SUBSCRIPTIONS = 900;
 export const STATS_INTERVAL_MS = 10 * 60_000;
 export const WATCHDOG_INTERVAL_MS = 30_000;
+// Mayhem coins are about 70% of launches and of Helius traffic; tracking them does not fit the
+// free plan (#56).
+export const TRACK_MAYHEM_COINS = false;
 export const GLOBAL_READ_ATTEMPTS = 3;
 export const GLOBAL_RETRY_DELAY_MS = 2_000;
 export const PUMPPORTAL_SUBSCRIPTIONS = [
@@ -127,6 +130,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     return deps.fetchAccounts(addresses);
   };
   const heliusUsage = () => ({ heliusBytes: subscriptions.bytesReceived(), heliusCalls });
+  let mayhemSkipped = 0;
   const checkSnapshot = (event: Extract<CurveTrackerEvent, { type: 'snapshot' }>): void => {
     const { snapshot } = event;
     const reserve = checkReserveInvariant(snapshot.state, constants.value);
@@ -186,6 +190,10 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
       if (routed.kind === 'migration') store.recordMigration(routed.migration);
       if (routed.kind !== 'launch') return;
       lastLaunchAtMs = clock.monotonicMs();
+      if (!TRACK_MAYHEM_COINS && routed.launch.isMayhemMode === true) {
+        mayhemSkipped += 1;
+        return;
+      }
       store.recordLaunch(routed.launch);
       tracker.track(routed.launch).catch((error: unknown) => {
         trackCallFailures += 1;
@@ -211,6 +219,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         store: store.stats(),
         ...heliusUsage(),
         invariantViolations,
+        mayhemSkipped,
       },
       'observer stats',
     );
@@ -257,7 +266,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
 
   const runDailySummary = async (): Promise<void> => {
     let from = clock.now();
-    let previous = { ...store.stats(), ...heliusUsage() };
+    let previous = { ...store.stats(), ...heliusUsage(), mayhemSkipped };
     while (!statsStop.signal.aborted) {
       try {
         await clock.sleep(msUntilNextUtcMidnight(clock.now()), { signal: statsStop.signal });
@@ -266,7 +275,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
       }
       const to = clock.now();
       store.flush();
-      const current = { ...store.stats(), ...heliusUsage() };
+      const current = { ...store.stats(), ...heliusUsage(), mayhemSkipped };
       deps.notify(
         formatDailySummary({
           from,
@@ -279,6 +288,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
           },
           heliusBytes: current.heliusBytes - previous.heliusBytes,
           heliusCalls: current.heliusCalls - previous.heliusCalls,
+          mayhemSkipped: current.mayhemSkipped - previous.mayhemSkipped,
         }),
       );
       from = to;

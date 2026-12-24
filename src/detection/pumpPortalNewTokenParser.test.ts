@@ -25,10 +25,23 @@ const validCreate = {
 };
 
 describe('parsePumpPortalNewToken', () => {
-  test('maps a real Pump.fun create to its mint and creator', () => {
+  test('maps a real Pump.fun create to its mint, creator and Mayhem flag', () => {
     expect(parsePumpPortalNewToken(samples[1])).toEqual({
       mint: '3dNTei6DqmoA97JkFqkTtbKDbLFwvpwUFJY8U9X4pump',
       creatorWallet: '3VF7CW2JqRU79yq3WCHdGY67BA6x3UtBxzrTPE1cdTqk',
+      isMayhemMode: false,
+    });
+    expect(parsePumpPortalNewToken(samples[2])).toMatchObject({ isMayhemMode: true });
+  });
+
+  test('a create without a usable Mayhem flag is still a launch, with the flag left out', () => {
+    expect(parsePumpPortalNewToken(validCreate)).toEqual({
+      mint: validCreate.mint,
+      creatorWallet: validCreate.traderPublicKey,
+    });
+    expect(parsePumpPortalNewToken({ ...validCreate, is_mayhem_mode: 'yes' })).toEqual({
+      mint: validCreate.mint,
+      creatorWallet: validCreate.traderPublicKey,
     });
   });
 
