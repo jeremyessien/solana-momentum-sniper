@@ -42,6 +42,9 @@ export type CurveStore = {
   readonly recordTrackingEnded: (ended: CurveTrackingEnded) => void;
   readonly recordFeedDropped: (feed: Feed, at: Date) => void;
   readonly recordFeedRestored: (feed: Feed, at: Date) => void;
+  // A stretch the feed went unread while it looked connected, written already closed so it never
+  // closes or is closed by an outage still open.
+  readonly recordFeedPaused: (feed: Feed, from: Date, to: Date) => void;
   readonly recordBlocksWaiting: (
     blocks: readonly bigint[],
     reason: BlockGapReason,
@@ -156,6 +159,9 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
   `);
   const openFeedGap = db.prepare(
     'INSERT INTO feed_gaps (session_id, feed, dropped_at_ms) VALUES (?, ?, ?)',
+  );
+  const insertClosedFeedGap = db.prepare(
+    'INSERT INTO feed_gaps (session_id, feed, dropped_at_ms, restored_at_ms) VALUES (?, ?, ?, ?)',
   );
   const closeFeedGap = db.prepare(`
     UPDATE feed_gaps SET restored_at_ms = ?
@@ -319,6 +325,9 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
     },
     recordFeedRestored: (feed, at) => {
       closeFeedGap.run(at.getTime(), requireSession(), feed);
+    },
+    recordFeedPaused: (feed, from, to) => {
+      insertClosedFeedGap.run(requireSession(), feed, from.getTime(), to.getTime());
     },
     recordBlocksWaiting: (blocks, reason, at) => {
       openBlockGaps(requireSession(), blocks, reason, at.getTime());

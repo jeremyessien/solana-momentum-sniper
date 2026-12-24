@@ -23,8 +23,10 @@ import {
   GLOBAL_READ_ATTEMPTS,
   GLOBAL_RETRY_DELAY_MS,
   type ObserverOutcome,
+  PAUSE_LATE_MS,
   runObserver,
   STATS_INTERVAL_MS,
+  subtractSpans,
   WATCHDOG_INTERVAL_MS,
 } from './runObserver.js';
 
@@ -259,6 +261,7 @@ const setup = (
     },
     rows: (sql: string) => db.prepare(sql).all(),
     exec: (sql: string) => db.exec(sql),
+    wallNowMs: () => T0 + nowMs,
     readAddresses: () => readAddresses,
   };
 };
@@ -540,20 +543,234 @@ describe('feed gaps', () => {
     await settle();
     h.rpcSockets[0]?.close();
     await settle();
-    h.advance(2 * 60_000);
-    await h.release(WATCHDOG_INTERVAL_MS);
+    for (let i = 0; i < 4; i++) {
+      h.advance(WATCHDOG_INTERVAL_MS);
+      await h.release(WATCHDOG_INTERVAL_MS);
+    }
     expect(h.notified).toEqual(['🚨 Helius connection down for 2 min']);
 
     await h.release(1_000);
-    await h.release(WATCHDOG_INTERVAL_MS);
-    h.advance(2 * 60_000);
-    h.notify(curveA, CREATED, accountOf(curveA, CREATED));
-    await h.release(WATCHDOG_INTERVAL_MS);
+    for (let i = 0; i < 5; i++) {
+      h.advance(WATCHDOG_INTERVAL_MS);
+      h.notify(curveA, CREATED, accountOf(curveA, CREATED));
+      await h.release(WATCHDOG_INTERVAL_MS);
+    }
     await h.stop();
 
     expect(h.notified).toEqual([
       '🚨 Helius connection down for 2 min',
-      '✅ Helius connection is back (after 2 min)',
+      // Down at 0 s, back at 120 s, first seen back by the tick at 150 s.
+      '✅ Helius connection is back (after 3 min)',
+    ]);
+  });
+
+  test('a watchdog tick 30 s late records the pause as a closed gap and says so', async () => {
+    const h = setup();
+    await settle();
+    h.advance(WATCHDOG_INTERVAL_MS + PAUSE_LATE_MS - 1);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    expect(h.notified.filter((m) => m.includes('paused'))).toEqual([]);
+
+    const shortPauseAtMs = h.wallNowMs();
+    h.advance(WATCHDOG_INTERVAL_MS + PAUSE_LATE_MS);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    const pausedAtMs = h.wallNowMs();
+    h.advance(62 * 60_000);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    await h.stop();
+
+    expect(h.notified.filter((m) => m.includes('paused'))).toEqual([
+      '⚠️ the observer was paused for 60 s, most likely by the machine sleeping; that stretch is marked as a gap in the data',
+      '⚠️ the observer was paused for 62 min, most likely by the machine sleeping; that stretch is marked as a gap in the data',
+    ]);
+    expect(h.rows('SELECT dropped_at_ms, restored_at_ms FROM feed_gaps ORDER BY id')).toEqual([
+      { dropped_at_ms: BigInt(shortPauseAtMs), restored_at_ms: BigInt(pausedAtMs) },
+      { dropped_at_ms: BigInt(pausedAtMs), restored_at_ms: BigInt(pausedAtMs + 62 * 60_000) },
+    ]);
+  });
+
+  test('a pause inside an outage adds no row of its own', async () => {
+    const h = setup();
+    await settle();
+    h.rpcSockets[0]?.close();
+    await settle();
+    const droppedAtMs = h.wallNowMs();
+    h.advance(5 * 60_000);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    h.advance(1_000);
+    await h.release(1_000);
+    await settle();
+    const restoredAtMs = h.wallNowMs();
+    // Once the outage is over, the next pause gets its own row again.
+    await h.release(WATCHDOG_INTERVAL_MS);
+    const secondPauseAtMs = h.wallNowMs();
+    h.advance(3 * 60_000);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    await h.stop();
+
+    expect(h.notified.filter((m) => m.includes('paused'))).toHaveLength(2);
+    expect(h.rows('SELECT dropped_at_ms, restored_at_ms FROM feed_gaps ORDER BY id')).toEqual([
+      { dropped_at_ms: BigInt(droppedAtMs), restored_at_ms: BigInt(restoredAtMs) },
+      {
+        dropped_at_ms: BigInt(secondPauseAtMs),
+        restored_at_ms: BigInt(secondPauseAtMs + 3 * 60_000),
+      },
+    ]);
+  });
+
+  test('a socket found dead at the wake gets the pause recorded up to its drop', async () => {
+    const h = setup();
+    await settle();
+    const pausedAtMs = h.wallNowMs();
+    h.advance(104_000);
+    h.rpcSockets[0]?.close();
+    await settle();
+    await h.release(WATCHDOG_INTERVAL_MS);
+    h.advance(1_000);
+    await h.release(1_000);
+    await settle();
+    await h.stop();
+
+    expect(
+      h.rows('SELECT dropped_at_ms, restored_at_ms FROM feed_gaps ORDER BY dropped_at_ms'),
+    ).toEqual([
+      { dropped_at_ms: BigInt(pausedAtMs), restored_at_ms: BigInt(pausedAtMs + 104_000) },
+      {
+        dropped_at_ms: BigInt(pausedAtMs + 104_000),
+        restored_at_ms: BigInt(pausedAtMs + 105_000),
+      },
+    ]);
+    expect(h.notified.filter((m) => m.includes('paused'))).toEqual([
+      '⚠️ the observer was paused for 104 s, most likely by the machine sleeping; that stretch is marked as a gap in the data',
+    ]);
+  });
+
+  test('after a long pause only the pause is reported, not the quiet it caused', async () => {
+    const h = setup();
+    await settle();
+    h.advance(62 * 60_000);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    h.advance(WATCHDOG_INTERVAL_MS);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    await h.stop();
+
+    expect(h.notified).toEqual([
+      '⚠️ the observer was paused for 62 min, most likely by the machine sleeping; that stretch is marked as a gap in the data',
+    ]);
+  });
+
+  test('an outage that closes before the late tick is not written again as the pause', async () => {
+    const h = setup();
+    await settle();
+    h.advance(10_000);
+    h.rpcSockets[0]?.close();
+    await settle();
+    h.advance(5 * 60_000);
+    await h.release(1_000);
+    await settle();
+    await h.release(WATCHDOG_INTERVAL_MS);
+    await h.stop();
+
+    expect(
+      h.rows('SELECT dropped_at_ms, restored_at_ms FROM feed_gaps ORDER BY dropped_at_ms'),
+    ).toEqual([
+      { dropped_at_ms: BigInt(T0), restored_at_ms: BigInt(T0 + 10_000) },
+      { dropped_at_ms: BigInt(T0 + 10_000), restored_at_ms: BigInt(T0 + 310_000) },
+    ]);
+  });
+
+  test('a socket found dead after the late tick, with nothing heard since, was down from the wake', async () => {
+    const h = setup();
+    await settle();
+    h.advance(104_000);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    h.advance(15_000);
+    h.rpcSockets[0]?.close();
+    await settle();
+    h.advance(1_000);
+    await h.release(1_000);
+    await settle();
+    await h.stop();
+
+    expect(
+      h.rows('SELECT dropped_at_ms, restored_at_ms FROM feed_gaps ORDER BY dropped_at_ms'),
+    ).toEqual([
+      { dropped_at_ms: BigInt(T0), restored_at_ms: BigInt(T0 + 104_000) },
+      { dropped_at_ms: BigInt(T0 + 104_000), restored_at_ms: BigInt(T0 + 120_000) },
+    ]);
+  });
+
+  test('only the first drop after a wake is moved back to it', async () => {
+    const h = setup();
+    await settle();
+    h.advance(104_000);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    h.advance(2_000);
+    h.rpcSockets[0]?.close();
+    await settle();
+    h.advance(1_000);
+    await h.release(1_000);
+    await settle();
+    h.advance(5_000);
+    h.rpcSockets[1]?.close();
+    await settle();
+    await h.stop();
+
+    expect(
+      h.rows('SELECT dropped_at_ms, restored_at_ms FROM feed_gaps ORDER BY dropped_at_ms'),
+    ).toEqual([
+      { dropped_at_ms: BigInt(T0), restored_at_ms: BigInt(T0 + 104_000) },
+      { dropped_at_ms: BigInt(T0 + 104_000), restored_at_ms: BigInt(T0 + 107_000) },
+      { dropped_at_ms: BigInt(T0 + 112_000), restored_at_ms: null },
+    ]);
+  });
+
+  test('a drop well after the wake starts when it happened, even with nothing heard since', async () => {
+    const h = setup();
+    await settle();
+    h.advance(104_000);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    h.advance(PAUSE_LATE_MS);
+    h.rpcSockets[0]?.close();
+    await settle();
+    await h.stop();
+
+    expect(h.rows('SELECT dropped_at_ms FROM feed_gaps ORDER BY dropped_at_ms')).toEqual([
+      { dropped_at_ms: BigInt(T0) },
+      { dropped_at_ms: BigInt(T0 + 104_000 + PAUSE_LATE_MS) },
+    ]);
+  });
+
+  test('a pause that an outage covers to within a second gets no sliver of a row', async () => {
+    const h = setup();
+    await settle();
+    h.advance(500);
+    h.rpcSockets[0]?.close();
+    await settle();
+    h.advance(5 * 60_000);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    await h.stop();
+
+    expect(h.rows('SELECT dropped_at_ms FROM feed_gaps')).toEqual([
+      { dropped_at_ms: BigInt(T0 + 500) },
+    ]);
+  });
+
+  test('a drop after the wake, once the feed was heard again, starts when it happened', async () => {
+    const h = setup();
+    await settle();
+    h.advance(104_000);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    h.advance(5_000);
+    h.notify(curveA, CREATED, accountOf(curveA, CREATED));
+    h.advance(10_000);
+    h.rpcSockets[0]?.close();
+    await settle();
+    await h.stop();
+
+    expect(h.rows('SELECT dropped_at_ms FROM feed_gaps ORDER BY dropped_at_ms')).toEqual([
+      { dropped_at_ms: BigInt(T0) },
+      { dropped_at_ms: BigInt(T0 + 119_000) },
     ]);
   });
 
@@ -731,5 +948,17 @@ describe('refusing to start', () => {
 
     expect(h.rpcSockets).toHaveLength(1);
     expect(await h.stop()).toEqual({ kind: 'stopped', reason: 'signal' });
+  });
+});
+
+describe('subtracting spans', () => {
+  test('cuts leave the parts outside them, and a reversed cut leaves the span whole', () => {
+    const span = { fromMs: 0, toMs: 10_000 };
+    expect(subtractSpans(span, [{ fromMs: 3_000, toMs: 6_000 }])).toEqual([
+      { fromMs: 0, toMs: 3_000 },
+      { fromMs: 6_000, toMs: 10_000 },
+    ]);
+    expect(subtractSpans(span, [{ fromMs: 6_000, toMs: 3_000 }])).toEqual([span]);
+    expect(subtractSpans(span, [{ fromMs: 500, toMs: Infinity }])).toEqual([]);
   });
 });

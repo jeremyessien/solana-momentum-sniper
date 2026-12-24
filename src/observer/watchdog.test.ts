@@ -11,6 +11,7 @@ import {
   NO_NOTIFICATIONS_MS,
   type Observation,
   ON_BATTERY_MS,
+  type Pause,
   projectedFreeTierShare,
   type WatchdogState,
 } from './watchdog.js';
@@ -22,6 +23,7 @@ const healthy = (nowMs: number, overrides: Partial<Observation> = {}): Observati
   lastNotificationAtMs: nowMs,
   blocks: 23,
   heliusDownSinceMs: undefined,
+  pauses: [],
   onBatterySinceMs: undefined,
   heliusBytes: 0,
   heliusCalls: 0,
@@ -102,6 +104,54 @@ describe('no notifications', () => {
   test('fires when no block is subscribed, saying so', () => {
     expect(run([healthy(NO_NOTIFICATIONS_MS, { lastNotificationAtMs: 0, blocks: 0 })])).toEqual([
       ['🚨 0 creation blocks subscribed but no Helius update for 3 min'],
+    ]);
+  });
+});
+
+describe('after a pause', () => {
+  const silentSinceStart = (nowMs: number, pauses: Pause[]) =>
+    healthy(nowMs, { lastCreatedLaunchAtMs: 0, lastNotificationAtMs: 0, pauses });
+
+  test('time paused does not count as quiet', () => {
+    const pauses = [{ endedAtMs: 64 * MIN, lengthMs: 62 * MIN }];
+    const messages = run([silentSinceStart(64 * MIN, pauses), silentSinceStart(65 * MIN, pauses)]);
+
+    expect(messages).toEqual([
+      [],
+      ['🚨 23 creation blocks subscribed but no Helius update for 3 min'],
+    ]);
+  });
+
+  test('only the paused time after the silence began, and none before it, is left out', () => {
+    const silentSince = (nowMs: number) =>
+      healthy(nowMs, {
+        lastNotificationAtMs: 10 * MIN,
+        pauses: [
+          { endedAtMs: 2 * MIN, lengthMs: MIN },
+          { endedAtMs: 12 * MIN, lengthMs: 5 * MIN },
+        ],
+      });
+    const messages = run([silentSince(15 * MIN - 1), silentSince(15 * MIN)]);
+
+    expect(messages).toEqual([
+      [],
+      ['🚨 23 creation blocks subscribed but no Helius update for 3 min'],
+    ]);
+  });
+
+  test('a silence that runs across short sleeps still adds up to an alarm', () => {
+    const p1 = { endedAtMs: 3 * MIN, lengthMs: 2 * MIN };
+    const p2 = { endedAtMs: 6 * MIN, lengthMs: 2 * MIN };
+    const messages = run([
+      silentSinceStart(3 * MIN, [p1]),
+      silentSinceStart(6 * MIN, [p1, p2]),
+      silentSinceStart(7 * MIN, [p1, p2]),
+    ]);
+
+    expect(messages).toEqual([
+      [],
+      [],
+      ['🚨 23 creation blocks subscribed but no Helius update for 3 min'],
     ]);
   });
 });
