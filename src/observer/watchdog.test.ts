@@ -193,6 +193,16 @@ describe('credit budget', () => {
     expect(messages[2]).toEqual(['🚨 Helius usage projects to 90% of the free credits this month']);
   });
 
+  test('fires just above 70%', () => {
+    const rate = bytesPerMsAt(0.7 + 1e-6);
+    expect(
+      run([
+        healthy(0, { heliusBytes: 0 }),
+        healthy(BUDGET_WINDOW_MS, { heliusBytes: rate * BUDGET_WINDOW_MS }),
+      ])[1],
+    ).toEqual(['🚨 Helius usage projects to 70% of the free credits this month']);
+  });
+
   test('stays quiet at 70% or below', () => {
     // Converting bytes to credits and back can land a rounding error above exactly 70%.
     const rate = bytesPerMsAt(0.7 - 1e-12);

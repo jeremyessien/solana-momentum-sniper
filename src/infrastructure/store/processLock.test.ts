@@ -76,6 +76,23 @@ describe('acquireProcessLock', () => {
     expect(take(path).kind).toBe('ok');
   });
 
+  test('a holder that keeps no reference to its lock still holds it after a garbage collection', async () => {
+    const path = lockPath();
+    const script = `import { acquireProcessLock } from ${JSON.stringify(new URL('./processLock.ts', import.meta.url).href)};
+      if (acquireProcessLock(process.argv[1]).kind !== 'ok') process.exit(3);
+      globalThis.gc(); globalThis.gc(); process.stdout.write('held'); setInterval(() => {}, 1000);`;
+    const child = spawn(
+      process.execPath,
+      ['--expose-gc', '--import', 'tsx', '--input-type=module', '-e', script, path],
+      { stdio: ['ignore', 'pipe', 'inherit'] },
+    );
+    children.push(child);
+    const [chunk] = (await once(child.stdout as NodeJS.ReadableStream, 'data')) as [Buffer];
+    expect(chunk.toString()).toBe('held');
+
+    expect(take(path)).toEqual({ kind: 'err', error: `another process holds ${path}` });
+  });
+
   test('release lets the next start take the lock', () => {
     const path = lockPath();
     const first = acquireProcessLock(path);

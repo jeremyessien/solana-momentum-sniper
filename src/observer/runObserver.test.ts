@@ -424,6 +424,24 @@ describe('feed gaps', () => {
     ]);
   });
 
+  test('each daily summary counts only the Helius calls of its own day', async () => {
+    const h = setup();
+    await settle();
+    h.frame(createFrameFor(standard));
+    await settle();
+    await h.release(1_000);
+    h.advance(DAY_MS);
+    await h.release(DAY_MS);
+    await settle();
+    h.advance(DAY_MS);
+    await h.release(DAY_MS);
+    await h.stop();
+
+    expect(h.notified).toHaveLength(2);
+    expect(h.notified[0]).toContain('MB streamed and 1 call,');
+    expect(h.notified[1]).toContain('MB streamed and 0 calls,');
+  });
+
   test('at midnight UTC the day is summarised through notify', async () => {
     const h = setup();
     await settle();
