@@ -29,7 +29,12 @@ export type Observation = {
 
 type AlarmName = 'no_launches' | 'no_notifications' | 'helius_down' | 'budget';
 
-type AlarmState = { readonly on: boolean; readonly fineSinceMs: number | undefined };
+type AlarmState = {
+  readonly on: boolean;
+  readonly fineSinceMs: number | undefined;
+  // When the trouble began, so the all-clear can say how long it lasted.
+  readonly badSinceMs?: number | undefined;
+};
 
 type Watch = { readonly sinceMs: number | undefined; readonly suppressed: boolean };
 
@@ -76,6 +81,7 @@ type Status = 'bad' | 'fine' | 'unsure';
 
 type Check = {
   readonly status: Status;
+  readonly badSinceMs: number | undefined;
   readonly clearAfterMs: number;
   readonly raised: () => string;
   readonly cleared: string;
@@ -152,6 +158,7 @@ export const evaluateWatchdog = (
             launchQuietMs >= NO_LAUNCHES_MS,
             recent(o.lastCreatedLaunchAtMs, NO_LAUNCHES_MS),
           ),
+      badSinceMs: o.nowMs - launchQuietMs,
       clearAfterMs: 0,
       raised: () => `no new curve seen in its creation slot for ${minutes(launchQuietMs)} min`,
       cleared: 'new curves are coming in again',
@@ -163,6 +170,7 @@ export const evaluateWatchdog = (
             notificationQuietMs >= NO_NOTIFICATIONS_MS,
             recent(o.lastNotificationAtMs, NO_NOTIFICATIONS_MS),
           ),
+      badSinceMs: o.nowMs - notificationQuietMs,
       clearAfterMs: 0,
       raised: () =>
         `${o.blocks} creation blocks subscribed but no Helius update for ${minutes(notificationQuietMs)} min`,
@@ -173,12 +181,14 @@ export const evaluateWatchdog = (
         downFor(o.heliusDownSinceMs) >= FEED_DOWN_MS,
         o.heliusDownSinceMs === undefined,
       ),
+      badSinceMs: o.heliusDownSinceMs,
       clearAfterMs: FEED_DOWN_MS,
       raised: () => `Helius connection down for ${minutes(downFor(o.heliusDownSinceMs))} min`,
       cleared: 'Helius connection is back',
     },
     budget: {
       status: share === undefined ? 'unsure' : statusOf(share > BUDGET_ALARM_SHARE, true),
+      badSinceMs: undefined,
       clearAfterMs: BUDGET_WINDOW_MS,
       raised: () =>
         `Helius usage projects to ${percent(share ?? 0)} of the free credits this month`,
@@ -192,17 +202,22 @@ export const evaluateWatchdog = (
     const current = state.alarms[name];
     if (check.status === 'bad') {
       if (!current.on) messages.push(`🚨 ${check.raised()}`);
-      alarms[name] = { on: true, fineSinceMs: undefined };
+      const badSinceMs = current.on ? current.badSinceMs : check.badSinceMs;
+      alarms[name] = { on: true, fineSinceMs: undefined, badSinceMs };
     } else if (!current.on) {
     } else if (check.status === 'unsure') {
-      alarms[name] = { on: true, fineSinceMs: undefined };
+      alarms[name] = { on: true, fineSinceMs: undefined, badSinceMs: current.badSinceMs };
     } else {
       const fineSinceMs = current.fineSinceMs ?? o.nowMs;
       if (o.nowMs - fineSinceMs >= check.clearAfterMs) {
-        messages.push(`✅ ${check.cleared}`);
+        const lasted =
+          current.badSinceMs === undefined
+            ? ''
+            : ` (after ${minutes(fineSinceMs - current.badSinceMs)} min)`;
+        messages.push(`✅ ${check.cleared}${lasted}`);
         alarms[name] = OFF;
       } else {
-        alarms[name] = { on: true, fineSinceMs };
+        alarms[name] = { on: true, fineSinceMs, badSinceMs: current.badSinceMs };
       }
     }
   }

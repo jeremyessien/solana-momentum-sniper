@@ -505,7 +505,7 @@ describe('feed gaps', () => {
 
     expect(h.notified).toEqual([
       '🚨 Helius connection down for 2 min',
-      '✅ Helius connection is back',
+      '✅ Helius connection is back (after 2 min)',
     ]);
   });
 

@@ -37,6 +37,42 @@ const makeStubBotApi = (overrides: Partial<TelegramBotApi> = {}): TelegramBotApi
 });
 
 describe('createTelegramClient', () => {
+  test('a sent message is reported sent, and a signal is passed through to the API', async () => {
+    const sendMessage = vi.fn().mockResolvedValue({});
+    const client = createTelegramClient({
+      botApi: makeStubBotApi({ sendMessage }),
+      recipientChatId: 12345,
+      logger: silentLogger(),
+    });
+    const signal = new AbortController().signal;
+
+    await expect(client.sendMessage('hi', signal)).resolves.toBe('sent');
+    expect(sendMessage).toHaveBeenCalledWith(12345, 'hi', { parse_mode: 'HTML' }, signal);
+  });
+
+  test('a network failure, a rate limit and a timeout are failed; a bad request is refused', async () => {
+    const outcomeOf = async (error: unknown, signal?: AbortSignal) =>
+      createTelegramClient({
+        botApi: makeStubBotApi({ sendMessage: vi.fn().mockRejectedValue(error) }),
+        recipientChatId: 1,
+        logger: silentLogger(),
+      }).sendMessage('x', signal);
+    const grammyError = (code: number) =>
+      new GrammyError(
+        'call failed',
+        { ok: false, error_code: code, description: 'nope' },
+        'sendMessage',
+        {},
+      );
+    const aborted = new AbortController();
+    aborted.abort();
+
+    expect(await outcomeOf(new HttpError('network', new Error('down')))).toBe('failed');
+    expect(await outcomeOf(grammyError(429))).toBe('failed');
+    expect(await outcomeOf(grammyError(400))).toBe('refused');
+    expect(await outcomeOf(new Error('aborted'), aborted.signal)).toBe('failed');
+  });
+
   test('sendMessage calls botApi with the configured chat id and HTML parse mode', async () => {
     const sendMessage = vi.fn().mockResolvedValue({});
     const botApi = makeStubBotApi({ sendMessage });
@@ -52,7 +88,7 @@ describe('createTelegramClient', () => {
     expect(sendMessage).toHaveBeenCalledWith(12345, '<b>hello</b>', { parse_mode: 'HTML' });
   });
 
-  test('logs an error and swallows the exception on 403 Forbidden', async () => {
+  test('logs an error and reports 403 Forbidden as refused', async () => {
     const error403 = new GrammyError(
       'Forbidden: bot was blocked by the user',
       { ok: false, error_code: 403, description: 'Forbidden: bot was blocked by the user' },
@@ -68,7 +104,7 @@ describe('createTelegramClient', () => {
       logger,
     });
 
-    await expect(client.sendMessage('any')).resolves.toBeUndefined();
+    await expect(client.sendMessage('any')).resolves.toBe('refused');
 
     expect(lines).toHaveLength(1);
     const entry = JSON.parse(lines[0] ?? '{}') as LogLineShape;
@@ -77,7 +113,7 @@ describe('createTelegramClient', () => {
     expect(entry.recipientChatId).toBe(12345);
   });
 
-  test('logs a warning and swallows the exception on a non-403 GrammyError', async () => {
+  test('logs a warning and reports a server error as failed, so it can be tried again', async () => {
     const error500 = new GrammyError(
       'Internal Server Error',
       { ok: false, error_code: 500, description: 'Internal Server Error' },
@@ -93,14 +129,14 @@ describe('createTelegramClient', () => {
       logger,
     });
 
-    await expect(client.sendMessage('any')).resolves.toBeUndefined();
+    await expect(client.sendMessage('any')).resolves.toBe('failed');
 
     expect(lines).toHaveLength(1);
     const entry = JSON.parse(lines[0] ?? '{}') as LogLineShape;
     expect(entry.level).toBe(40);
   });
 
-  test('logs a warning and swallows the exception on a non-GrammyError throw', async () => {
+  test('logs a warning and reports an error that is neither network nor Telegram as refused', async () => {
     const sendMessage = vi.fn().mockRejectedValue(new TypeError('network down'));
     const { logger, lines } = capturingLogger();
 
@@ -110,7 +146,7 @@ describe('createTelegramClient', () => {
       logger,
     });
 
-    await expect(client.sendMessage('any')).resolves.toBeUndefined();
+    await expect(client.sendMessage('any')).resolves.toBe('refused');
 
     expect(lines).toHaveLength(1);
     const entry = JSON.parse(lines[0] ?? '{}') as LogLineShape;

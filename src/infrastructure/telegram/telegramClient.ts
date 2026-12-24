@@ -9,6 +9,7 @@ export type TelegramBotApi = {
     chatId: number,
     text: string,
     options: { parse_mode: 'HTML' },
+    signal?: AbortSignal,
   ) => Promise<unknown>;
   readonly getMe: (signal?: AbortSignal) => Promise<{ username: string }>;
 };
@@ -17,7 +18,13 @@ export const createGrammyBotApi = (token: string): TelegramBotApi => {
   const bot = new Bot(token);
   bot.api.config.use(apiThrottler());
   return {
-    sendMessage: (chatId, text, options) => bot.api.sendMessage(chatId, text, options),
+    sendMessage: (chatId, text, options, signal) =>
+      bot.api.sendMessage(
+        chatId,
+        text,
+        options,
+        signal as Parameters<typeof bot.api.sendMessage>[3],
+      ),
     getMe: async (signal) => {
       // grammy types the signal as its polyfill's AbortSignal; it accepts Node's own at runtime.
       const me = await bot.api.getMe(signal as Parameters<typeof bot.api.getMe>[0]);
@@ -26,8 +33,12 @@ export const createGrammyBotApi = (token: string): TelegramBotApi => {
   };
 };
 
+// 'refused' is Telegram answering that this message can't go through (a blocked chat, bad HTML);
+// sending it again would fail the same way. 'failed' might pass on another try.
+export type SendOutcome = 'sent' | 'failed' | 'refused';
+
 export type TelegramClient = {
-  readonly sendMessage: (text: string) => Promise<void>;
+  readonly sendMessage: (text: string, signal?: AbortSignal) => Promise<SendOutcome>;
   readonly getBotUsername: (signal?: AbortSignal) => Promise<string>;
 };
 
@@ -38,22 +49,33 @@ export type TelegramClientConfig = {
 };
 
 export const createTelegramClient = (config: TelegramClientConfig): TelegramClient => {
-  const sendMessage = async (text: string): Promise<void> => {
+  const sendMessage = async (text: string, signal?: AbortSignal): Promise<SendOutcome> => {
     try {
-      await config.botApi.sendMessage(config.recipientChatId, text, { parse_mode: 'HTML' });
+      if (signal === undefined) {
+        await config.botApi.sendMessage(config.recipientChatId, text, { parse_mode: 'HTML' });
+      } else {
+        await config.botApi.sendMessage(
+          config.recipientChatId,
+          text,
+          { parse_mode: 'HTML' },
+          signal,
+        );
+      }
+      return 'sent';
     } catch (err) {
       if (err instanceof GrammyError && err.error_code === 403) {
         config.logger.error(
           { recipientChatId: config.recipientChatId, description: err.description },
           'Telegram 403 Forbidden: the recipient has not started a chat with the bot or has blocked it. Open Telegram, find the bot, and send /start.',
         );
-        return;
+        return 'refused';
       }
       const message = err instanceof Error ? err.message : String(err);
       config.logger.warn(
         { err: message, recipientChatId: config.recipientChatId },
         'Telegram sendMessage failed',
       );
+      return signal?.aborted === true || mightPass(err) ? 'failed' : 'refused';
     }
   };
 
