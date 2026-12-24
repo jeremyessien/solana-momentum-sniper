@@ -36,7 +36,8 @@ const feesOn = (amount: bigint, fees: CurveFees): readonly [bigint, bigint] => [
 ];
 
 // Fees are paid on top, so the curve gets the most that still fits the budget once both fees are
-// added. The program's exact-SOL-in buys hand back about 1e-8 fewer tokens than this formula.
+// added. Since the fees are at least the bps share, budget * 1e4 / (1e4 + bps) is never too low.
+// The program prices the tokens on one lamport less than it takes (10 of 10 captured buys).
 export const quoteBuy = (
   reserves: CurveReserves,
   budget: bigint,
@@ -49,9 +50,9 @@ export const quoteBuy = (
     return amount + protocolFee + creatorFee;
   };
   while (curveQuote > 0n && total(curveQuote) > budget) curveQuote -= 1n;
-  while (total(curveQuote + 1n) <= budget) curveQuote += 1n;
+  const priced = curveQuote > 0n ? curveQuote - 1n : 0n;
   const tokens =
-    (reserves.virtualTokenReserves * curveQuote) / (reserves.virtualQuoteReserves + curveQuote);
+    (reserves.virtualTokenReserves * priced) / (reserves.virtualQuoteReserves + priced);
   if (tokens === 0n) return err({ kind: 'rounds_to_nothing' });
   if (tokens > reserves.realTokenReserves) return err({ kind: 'exceeds_curve' });
   const [protocolFee, creatorFee] = feesOn(curveQuote, fees);

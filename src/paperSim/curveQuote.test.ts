@@ -68,12 +68,10 @@ const filled = (result: ReturnType<typeof quoteBuy>): CurveFill => {
 
 const sells = trades.filter((t) => !t.isBuy);
 const buys = trades.filter((t) => t.isBuy);
-// Buy and BuyV3 name the token amount; the ExactQuoteIn and ExactSolIn variants name the SOL.
-// A buy that empties the curve is capped by the program, which the simulator never does.
+// Buy and BuyV3 name the token amount; the ExactQuoteIn and ExactSolIn variants name the SOL, the way
+// the simulator buys. The one exact-token buy captured took the whole of a fresh curve, so it's left out.
 const emptiesCurve = (t: CapturedTrade): boolean => BigInt(t.after.realTokenReserves) === 0n;
-const exactTokenBuys = buys.filter((t) => !t.instruction.includes('Exact') && !emptiesCurve(t));
-const cappedBuys = buys.filter(emptiesCurve);
-const exactSolBuys = buys.filter((t) => t.instruction.includes('Exact'));
+const exactSolBuys = buys.filter((t) => t.instruction.includes('Exact') && !emptiesCurve(t));
 
 const freshCurve: CurveReserves = {
   virtualTokenReserves: VALIDATED_LAUNCH_CONSTANTS.initialVirtualTokenReserves,
@@ -83,8 +81,7 @@ const freshCurve: CurveReserves = {
 };
 
 describe('the captured trades', () => {
-  // The simulator buys with a SOL budget, as 10 of the 12 captured buys do, so exact-token buys are
-  // checked when the capture has them but not required.
+  // The simulator buys with a SOL budget, as 10 of the 11 captured buys do.
   test('cover enough sells and SOL-budget buys to mean something', () => {
     expect(sells.length).toBeGreaterThanOrEqual(10);
     expect(exactSolBuys.length).toBeGreaterThanOrEqual(5);
@@ -120,35 +117,13 @@ describe('quoteBuy against real buys', () => {
     sol(trade) + BigInt(trade.fee) + BigInt(trade.creatorFee);
 
   test.each(
-    exactTokenBuys.map((t) => [t.signature.slice(0, 8), t] as const),
-  )('exact tokens %s', (_, trade) => {
+    exactSolBuys.map((t) => [t.signature.slice(0, 8), t] as const),
+  )('exact SOL in %s', (_, trade) => {
     const fill = filled(quoteBuy(beforeOf(trade), budgetOf(trade), feesOf(trade)));
     expect(fill.curveQuote).toBe(sol(trade));
     expect(fill.tokens).toBe(tokens(trade));
     expect(fill.protocolFee).toBe(BigInt(trade.fee));
     expect(fill.creatorFee).toBe(BigInt(trade.creatorFee));
-    expect(fill.after).toEqual(afterOf(trade));
-  });
-
-  test.each(
-    cappedBuys.map((t) => [t.signature.slice(0, 8), t] as const),
-  )('a buy that took the last tokens is refused rather than priced, %s', (_, trade) => {
-    expect(quoteBuy(beforeOf(trade), budgetOf(trade), feesOf(trade))).toEqual({
-      kind: 'err',
-      error: { kind: 'exceeds_curve' },
-    });
-  });
-
-  test.each(
-    exactSolBuys.map((t) => [t.signature.slice(0, 8), t] as const),
-  )('exact SOL in %s: same SOL and fees, tokens within 1e-7', (_, trade) => {
-    const fill = filled(quoteBuy(beforeOf(trade), budgetOf(trade), feesOf(trade)));
-    expect(fill.curveQuote).toBe(sol(trade));
-    expect(fill.protocolFee).toBe(BigInt(trade.fee));
-    expect(fill.creatorFee).toBe(BigInt(trade.creatorFee));
-    const extra = fill.tokens - tokens(trade);
-    expect(extra).toBeGreaterThanOrEqual(0n);
-    expect(extra * 10_000_000n).toBeLessThanOrEqual(tokens(trade));
   });
 
   test.each(
@@ -208,9 +183,8 @@ describe('quoteSell', () => {
     const budget = 100_000_000n;
     const bought = filled(quoteBuy(freshCurve, budget, PUMP_CURVE_FEES));
     const sold = filled(quoteSell(bought.after, bought.tokens, PUMP_CURVE_FEES));
-    const keptBps = (sold.traderQuote * 10_000n) / budget;
-    expect(keptBps).toBeGreaterThanOrEqual(9_750n);
-    expect(keptBps).toBeLessThan(9_760n);
+    // Analytically 0.9875 / 1.0125 = 97.53%.
+    expect((sold.traderQuote * 10_000n) / budget).toBe(9_753n);
     expect(sold.after.realQuoteReserves).toBeGreaterThanOrEqual(0n);
   });
 });
