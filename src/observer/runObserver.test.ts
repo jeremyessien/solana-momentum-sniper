@@ -26,6 +26,7 @@ import {
   PAUSE_LATE_MS,
   runObserver,
   STATS_INTERVAL_MS,
+  subtractSpans,
   WATCHDOG_INTERVAL_MS,
 } from './runObserver.js';
 
@@ -699,6 +700,31 @@ describe('feed gaps', () => {
     ]);
   });
 
+  test('only the first drop after a wake is moved back to it', async () => {
+    const h = setup();
+    await settle();
+    h.advance(104_000);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    h.advance(2_000);
+    h.rpcSockets[0]?.close();
+    await settle();
+    h.advance(1_000);
+    await h.release(1_000);
+    await settle();
+    h.advance(5_000);
+    h.rpcSockets[1]?.close();
+    await settle();
+    await h.stop();
+
+    expect(
+      h.rows('SELECT dropped_at_ms, restored_at_ms FROM feed_gaps ORDER BY dropped_at_ms'),
+    ).toEqual([
+      { dropped_at_ms: BigInt(T0), restored_at_ms: BigInt(T0 + 104_000) },
+      { dropped_at_ms: BigInt(T0 + 104_000), restored_at_ms: BigInt(T0 + 107_000) },
+      { dropped_at_ms: BigInt(T0 + 112_000), restored_at_ms: null },
+    ]);
+  });
+
   test('a drop well after the wake starts when it happened, even with nothing heard since', async () => {
     const h = setup();
     await settle();
@@ -922,5 +948,17 @@ describe('refusing to start', () => {
 
     expect(h.rpcSockets).toHaveLength(1);
     expect(await h.stop()).toEqual({ kind: 'stopped', reason: 'signal' });
+  });
+});
+
+describe('subtracting spans', () => {
+  test('cuts leave the parts outside them, and a reversed cut leaves the span whole', () => {
+    const span = { fromMs: 0, toMs: 10_000 };
+    expect(subtractSpans(span, [{ fromMs: 3_000, toMs: 6_000 }])).toEqual([
+      { fromMs: 0, toMs: 3_000 },
+      { fromMs: 6_000, toMs: 10_000 },
+    ]);
+    expect(subtractSpans(span, [{ fromMs: 6_000, toMs: 3_000 }])).toEqual([span]);
+    expect(subtractSpans(span, [{ fromMs: 500, toMs: Infinity }])).toEqual([]);
   });
 });

@@ -22,7 +22,12 @@ import { createCurveStore } from '../infrastructure/store/curveStore.js';
 import type { LaunchConstants } from '../shared/launchConstants.js';
 import { err, ok, type Result } from '../shared/result.js';
 import { formatDailySummary, msUntilNextUtcMidnight } from './dailySummary.js';
-import { evaluateWatchdog, initialWatchdogState, type WatchdogState } from './watchdog.js';
+import {
+  evaluateWatchdog,
+  initialWatchdogState,
+  type Pause,
+  type WatchdogState,
+} from './watchdog.js';
 
 export const STATS_INTERVAL_MS = 10 * 60_000;
 // A watchdog tick this late means the process was paused, by sleep or a freeze. The monotonic clock
@@ -31,12 +36,19 @@ export const PAUSE_LATE_MS = 30_000;
 
 type Span = { readonly fromMs: number; readonly toMs: number };
 
-// The parts of a span outside every cut, at least a second long.
-const subtractSpans = (span: Span, cuts: readonly Span[]): Span[] => {
+// Enough to cover any quiet stretch the watchdog still judges; an older one only shortens what
+// counts as paused, so an alarm can come early, never late.
+const MAX_PAUSES_KEPT = 100;
+
+// The parts of a span outside every cut, at least a second long. A cut that ends before it starts,
+// from a wall clock stepped back, cuts nothing.
+export const subtractSpans = (span: Span, cuts: readonly Span[]): Span[] => {
   let parts = [span];
   for (const cut of cuts) {
     parts = parts.flatMap((part) => {
-      if (cut.toMs <= part.fromMs || cut.fromMs >= part.toMs) return [part];
+      if (cut.toMs <= cut.fromMs || cut.toMs <= part.fromMs || cut.fromMs >= part.toMs) {
+        return [part];
+      }
       const left = { fromMs: part.fromMs, toMs: Math.min(cut.fromMs, part.toMs) };
       const right = { fromMs: Math.max(cut.toMs, part.fromMs), toMs: part.toMs };
       return [left, right].filter((p) => p.toMs > p.fromMs);
@@ -140,9 +152,10 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
   let openGapFrom: Date | undefined;
   // Outages closed since the last watchdog tick, so a pause row never repeats one.
   let closedOutages: Span[] = [];
-  // The end of the latest pause. A feed found dead after it, with nothing heard in between, was
-  // dead from the wake.
-  let resumed: { readonly atMs: number; readonly at: Date } | undefined;
+  let pauses: Pause[] = [];
+  // The end of the latest pause, until the feed is heard, drops or is restored. The first drop after
+  // it, with nothing heard in between, was dead from the wake.
+  let unheardSinceWake: { readonly atMs: number; readonly at: Date } | undefined;
 
   const flaggedCurves = new Set<string>();
   let invariantViolations = 0;
@@ -188,6 +201,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
   const handleSubscriptionEvent = (event: ProgramSubscriptionEvent): void => {
     switch (event.type) {
       case 'notification':
+        unheardSinceWake = undefined;
         lastNotificationAtMs = clock.monotonicMs();
         watcher.observeSlot(event.slot);
         tracker.handleNotification({
@@ -232,11 +246,9 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         lastOutage !== undefined && nowMs - lastOutage.restoredAtMs < STABLE_CONNECTION_MS
           ? lastOutage.sinceMs
           : nowMs;
-      const deadSinceWake =
-        resumed !== undefined &&
-        nowMs - resumed.atMs < PAUSE_LATE_MS &&
-        (lastNotificationAtMs === undefined || lastNotificationAtMs < resumed.atMs);
-      const from = deadSinceWake && resumed !== undefined ? resumed.at : at;
+      const wake = unheardSinceWake;
+      unheardSinceWake = undefined;
+      const from = wake !== undefined && nowMs - wake.atMs < PAUSE_LATE_MS ? wake.at : at;
       openGapFrom = from;
       recordGap('feed dropped', () => store.recordFeedDropped('helius', from));
     },
@@ -245,6 +257,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         lastOutage = { sinceMs: heliusDownSinceMs, restoredAtMs: clock.monotonicMs() };
       }
       heliusDownSinceMs = undefined;
+      unheardSinceWake = undefined;
       if (openGapFrom !== undefined) {
         closedOutages.push({ fromMs: openGapFrom.getTime(), toMs: at.getTime() });
       }
@@ -363,7 +376,8 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         store.recordFeedPaused('helius', new Date(part.fromMs), new Date(part.toMs)),
       );
     }
-    resumed = { atMs: nowMs, at: nowAt };
+    unheardSinceWake = { atMs: nowMs, at: nowAt };
+    pauses = [...pauses, { endedAtMs: nowMs, lengthMs: pausedMs }].slice(-MAX_PAUSES_KEPT);
     logger.warn({ pausedMs }, 'observer was paused');
     const length =
       pausedMs < 2 * 60_000
@@ -398,7 +412,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         lastNotificationAtMs,
         blocks: subscriptions.subscribed().length,
         heliusDownSinceMs,
-        resumedAtMs: resumed?.atMs,
+        pauses,
         onBatterySinceMs,
         ...heliusUsage(),
         dataErrors: tracker.stats().decodeFailures + invariantViolations,

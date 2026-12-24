@@ -12,6 +12,8 @@ export const CREDITS_PER_CALL = 1;
 export const FREE_CREDITS_PER_MONTH = 1_000_000;
 const MONTH_MS = 30 * 24 * 60 * 60_000;
 
+export type Pause = { readonly endedAtMs: number; readonly lengthMs: number };
+
 export type Observation = {
   readonly nowMs: number;
   readonly startedAtMs: number;
@@ -21,9 +23,9 @@ export type Observation = {
   readonly lastNotificationAtMs: number | undefined;
   readonly blocks: number;
   readonly heliusDownSinceMs: number | undefined;
-  // The end of the latest pause, such as a sleep. Quiet time counts from it, since nothing could be
-  // seen while paused.
-  readonly resumedAtMs: number | undefined;
+  // Recent pauses, such as sleeps. Quiet time counts only time awake, since nothing could be seen
+  // while paused, without forgetting a silence that began before one.
+  readonly pauses: readonly Pause[];
   readonly onBatterySinceMs: number | undefined;
   readonly heliusBytes: number;
   readonly heliusCalls: number;
@@ -147,13 +149,13 @@ export const evaluateWatchdog = (
   const blind = o.heliusDownSinceMs !== undefined;
   const launchWatch = nextWatch(state.launchWatch, blind, o.nowMs);
   const notificationWatch = nextWatch(state.notificationWatch, blind, o.nowMs);
-  const quietFor = (lastAtMs: number | undefined, watch: Watch): number =>
-    o.nowMs -
-    Math.max(
-      lastAtMs ?? o.startedAtMs,
-      watch.sinceMs ?? o.startedAtMs,
-      o.resumedAtMs ?? o.startedAtMs,
-    );
+  const quietFor = (lastAtMs: number | undefined, watch: Watch): number => {
+    const fromMs = Math.max(lastAtMs ?? o.startedAtMs, watch.sinceMs ?? o.startedAtMs);
+    const pausedMs = o.pauses
+      .filter((pause) => pause.endedAtMs > fromMs)
+      .reduce((sum, pause) => sum + Math.min(pause.lengthMs, pause.endedAtMs - fromMs), 0);
+    return o.nowMs - fromMs - pausedMs;
+  };
   const recent = (lastAtMs: number | undefined, withinMs: number): boolean =>
     lastAtMs !== undefined && o.nowMs - lastAtMs < withinMs;
   const downFor = (sinceMs: number | undefined): number =>
