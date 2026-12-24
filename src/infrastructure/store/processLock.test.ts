@@ -31,12 +31,20 @@ describe('acquireProcessLock', () => {
 
   test('a second taker is refused while the holder is running', () => {
     const path = lockPath();
-    acquireProcessLock(path);
+    writeFileSync(path, String(process.ppid));
 
     expect(acquireProcessLock(path)).toEqual({
       kind: 'err',
-      error: `another process (pid ${process.pid}) holds ${path}`,
+      error: `another process (pid ${process.ppid}) holds ${path}`,
     });
+  });
+
+  test('a lock naming our own pid, left from before a reboot, is taken over', () => {
+    const path = lockPath();
+    writeFileSync(path, String(process.pid));
+
+    expect(acquireProcessLock(path).kind).toBe('ok');
+    expect(readFileSync(path, 'utf-8')).toBe(String(process.pid));
   });
 
   test("a lock held by another user's running process is refused", () => {

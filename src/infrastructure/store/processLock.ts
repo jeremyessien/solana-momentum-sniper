@@ -36,7 +36,8 @@ export const acquireProcessLock = (path: string): Result<ProcessLock, string> =>
       }
     }
     const owner = ownerOf(path);
-    if (owner !== undefined && isRunning(owner)) {
+    // After a reboot the same pid can come back, and that lock is ours from a previous boot.
+    if (owner !== undefined && owner !== process.pid && isRunning(owner)) {
       return err(`another process (pid ${owner}) holds ${path}`);
     }
     rmSync(path, { force: true });
