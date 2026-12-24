@@ -263,7 +263,11 @@ describe('tracking', () => {
     expect(h.tracker.stats().ignored).toBe(0);
     // Once its block is too old, the next sweep forgets it, and it's ignored as any old curve is.
     await h.advance(SWEEP_INTERVAL_MS);
-    h.tracker.handleNotification({ curveAddress: CURVE_A, slot: TOO_OLD + 1n, dataBase64: slice() });
+    h.tracker.handleNotification({
+      curveAddress: CURVE_A,
+      slot: TOO_OLD + 1n,
+      dataBase64: slice(),
+    });
 
     expect(h.of('launch')).toHaveLength(1);
     expect(h.tracker.stats().ignored).toBe(1);
