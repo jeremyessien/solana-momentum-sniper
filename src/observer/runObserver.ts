@@ -279,10 +279,11 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     const read = deps.readPowerSource;
     if (read === undefined || readingPower) return;
     readingPower = true;
+    const askedAtMs = clock.monotonicMs();
     void read()
       .then((source) => {
         if (source === 'battery' && onBatterySinceMs === undefined) {
-          onBatterySinceMs = clock.monotonicMs();
+          onBatterySinceMs = askedAtMs;
           logger.warn('running on battery power');
         } else if (source === 'ac' && onBatterySinceMs !== undefined) {
           onBatterySinceMs = undefined;

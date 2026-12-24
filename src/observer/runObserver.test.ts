@@ -89,6 +89,7 @@ const setup = (
   opened.push(db);
 
   let nowMs = 0;
+  let powerReadBefore = false;
   const sleepers: { ms: number; resolve: () => void }[] = [];
   const clock: Clock = {
     now: () => new Date(T0 + nowMs),
@@ -199,7 +200,14 @@ const setup = (
     connectRpc,
     ...(options.power === undefined
       ? {}
-      : { readPowerSource: async () => options.power?.current ?? 'unknown' }),
+      : {
+          // A real read takes a few milliseconds, so the clock moves before the first one answers.
+          readPowerSource: async () => {
+            if (!powerReadBefore) nowMs += 40;
+            powerReadBefore = true;
+            return options.power?.current ?? 'unknown';
+          },
+        }),
   }).then((result) => {
     order.push('observer stopped');
     outcome = result;
@@ -500,7 +508,10 @@ describe('feed gaps', () => {
     const h = setup({ power });
     await settle();
     await h.release(WATCHDOG_INTERVAL_MS);
-    for (let i = 0; i < 4; i++) {
+    // The first read answered 40 ms after its tick; the next tick still comes 30 s after the last.
+    h.advance(WATCHDOG_INTERVAL_MS - 40);
+    await h.release(WATCHDOG_INTERVAL_MS);
+    for (let i = 0; i < 3; i++) {
       h.advance(WATCHDOG_INTERVAL_MS);
       await h.release(WATCHDOG_INTERVAL_MS);
     }

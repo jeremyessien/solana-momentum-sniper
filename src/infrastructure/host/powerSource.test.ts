@@ -18,7 +18,8 @@ describe('power source', () => {
         "Now drawing from 'Battery Power'\n -InternalBattery-0\t40%; AC attached; not charging\n",
       ),
     ).toBe('battery');
-    expect(parsePmsetBatt("Now drawing from 'UPS Power'\n")).toBe('unknown');
+    expect(parsePmsetBatt("Now drawing from 'UPS Power'\n")).toBe('battery');
+    expect(parsePmsetBatt("Now drawing from 'Solar Power'\n")).toBe('unknown');
     expect(parsePmsetBatt('')).toBe('unknown');
   });
 

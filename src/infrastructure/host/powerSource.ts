@@ -8,7 +8,13 @@ const READ_TIMEOUT_MS = 5_000;
 
 export const parsePmsetBatt = (output: string): PowerSource => {
   if (output.includes("drawing from 'AC Power'")) return 'ac';
-  if (output.includes("drawing from 'Battery Power'")) return 'battery';
+  // A UPS reports its own power only once the mains has failed.
+  if (
+    output.includes("drawing from 'Battery Power'") ||
+    output.includes("drawing from 'UPS Power'")
+  ) {
+    return 'battery';
+  }
   return 'unknown';
 };
 
@@ -19,8 +25,13 @@ export const createReadPowerSource = (
   if (platform !== 'darwin') return async () => 'unknown';
   return () =>
     new Promise((resolve) => {
-      execFile(PMSET, ['-g', 'batt'], { timeout: READ_TIMEOUT_MS }, (error, stdout) => {
-        resolve(error === null ? parsePmsetBatt(stdout) : 'unknown');
-      });
+      execFile(
+        PMSET,
+        ['-g', 'batt'],
+        { timeout: READ_TIMEOUT_MS, killSignal: 'SIGKILL' },
+        (error, stdout) => {
+          resolve(error === null ? parsePmsetBatt(stdout) : 'unknown');
+        },
+      );
     });
 };
