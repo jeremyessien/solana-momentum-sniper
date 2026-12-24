@@ -114,7 +114,7 @@ describe('createSqliteEventStore', () => {
       'feed_gaps',
       'launches',
       'lifecycle_events',
-      'migrations',
+      'pump_migrations',
       'sessions',
       'tracked_tokens',
       'trade_events',

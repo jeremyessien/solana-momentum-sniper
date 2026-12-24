@@ -27,7 +27,8 @@ export type CurveStore = {
   readonly recordSnapshot: (snapshot: CurveSnapshotObserved) => void;
   readonly recordTrackingEnded: (ended: CurveTrackingEnded) => void;
   readonly recordMigration: (migration: MigrationReported) => void;
-  readonly recordFeedGap: (feed: Feed, droppedAt: Date, restoredAt: Date) => void;
+  readonly recordFeedDropped: (feed: Feed, at: Date) => void;
+  readonly recordFeedRestored: (feed: Feed, at: Date) => void;
   readonly flush: () => void;
   readonly start: (signal: AbortSignal) => Promise<void>;
   readonly stats: () => CurveStoreStats;
@@ -39,57 +40,86 @@ export type CurveStoreConfig = {
   readonly logger: Logger;
 };
 
-const fitsI64 = (state: CurveSnapshotObserved['state']): boolean =>
-  [
-    state.virtualTokenReserves,
-    state.virtualQuoteReserves,
-    state.realTokenReserves,
-    state.realQuoteReserves,
-    state.tokenTotalSupply,
-  ].every((value) => value >= 0n && value <= I64_MAX);
+type Launch = { readonly id: bigint; described: boolean };
+type Pending = { readonly launch: Launch; readonly snapshot: CurveSnapshotObserved };
+
+const inI64 = (value: bigint): boolean => value >= 0n && value <= I64_MAX;
+
+const fitsColumns = (snapshot: CurveSnapshotObserved): boolean => {
+  const { state } = snapshot;
+  return (
+    Number.isFinite(snapshot.observedAt.getTime()) &&
+    [
+      snapshot.slot,
+      state.virtualTokenReserves,
+      state.virtualQuoteReserves,
+      state.realTokenReserves,
+      state.realQuoteReserves,
+      state.tokenTotalSupply,
+    ].every(inI64)
+  );
+};
 
 export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
   const { db, clock, logger } = config;
 
   const insertSession = db.prepare('INSERT INTO sessions (started_at_ms) VALUES (?)');
-  const closeSession = db.prepare(
-    'UPDATE sessions SET ended_at_ms = ?, end_reason = ? WHERE id = ?',
-  );
+  const closeSession = db.prepare(`
+    UPDATE sessions
+       SET ended_at_ms = ?, end_reason = ?,
+           snapshots_written = ?, snapshots_dropped = ?, snapshots_refused = ?
+     WHERE id = ?
+  `);
   const insertLaunch = db.prepare(`
     INSERT INTO launches (mint, internal_id, creator_wallet, detected_at_ms, session_id)
     VALUES (?, ?, ?, ?, ?)
     ON CONFLICT (mint) DO NOTHING
   `);
-  const describeCurve = db.prepare(`
-    UPDATE launches SET curve_address = ?, curve_class = ?, quote_mint = ?
-     WHERE mint = ?
-  `);
+  const launchIdOf = db.prepare('SELECT id FROM launches WHERE mint = ?');
+  const describeCurve = db.prepare(
+    'UPDATE launches SET curve_address = ?, curve_class = ?, quote_mint = ? WHERE id = ?',
+  );
   const endLaunch = db.prepare(`
     UPDATE launches
-       SET curve_address = ?, ended_at_ms = ?, end_reason = ?, snapshots = ?, decode_failures = ?
+       SET curve_address = ?, ended_at_ms = ?, end_reason = ?,
+           snapshots_emitted = ?, decode_failures = ?
      WHERE mint = ?
   `);
   const insertSnapshot = db.prepare(`
     INSERT INTO curve_snapshots
-      (mint, slot, observed_at_ms, source, virtual_token_reserves, virtual_quote_reserves,
+      (launch_id, slot, observed_at_ms, source, virtual_token_reserves, virtual_quote_reserves,
        real_token_reserves, real_quote_reserves, token_total_supply, complete)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT (mint, slot) DO NOTHING
+    ON CONFLICT (launch_id, slot) DO NOTHING
   `);
   const insertMigration = db.prepare(`
-    INSERT INTO migrations (mint, signature, reported_at_ms) VALUES (?, ?, ?)
+    INSERT INTO pump_migrations (mint, signature, reported_at_ms) VALUES (?, ?, ?)
     ON CONFLICT (mint, signature) DO NOTHING
   `);
-  const insertFeedGap = db.prepare(`
-    INSERT INTO feed_gaps (session_id, feed, dropped_at_ms, restored_at_ms) VALUES (?, ?, ?, ?)
+  const openFeedGap = db.prepare(
+    'INSERT INTO feed_gaps (session_id, feed, dropped_at_ms) VALUES (?, ?, ?)',
+  );
+  const closeFeedGap = db.prepare(`
+    UPDATE feed_gaps SET restored_at_ms = ?
+     WHERE session_id = ? AND feed = ? AND restored_at_ms IS NULL
   `);
 
-  const writeBatch = db.transaction((batch: readonly CurveSnapshotObserved[]): number => {
+  const writeBatch = db.transaction((batch: readonly Pending[]): number => {
+    const describedNow = new Set<Launch>();
     let inserted = 0;
-    for (const snapshot of batch) {
+    for (const { launch, snapshot } of batch) {
       const { state } = snapshot;
+      if (!launch.described && !describedNow.has(launch)) {
+        describedNow.add(launch);
+        describeCurve.run(
+          snapshot.curveAddress,
+          classifyBondingCurve(state),
+          state.quoteMint,
+          launch.id,
+        );
+      }
       inserted += insertSnapshot.run(
-        snapshot.mint,
+        launch.id,
         snapshot.slot,
         snapshot.observedAt.getTime(),
         snapshot.source,
@@ -101,13 +131,14 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
         state.complete ? 1 : 0,
       ).changes;
     }
+    for (const launch of describedNow) launch.described = true;
     return inserted;
   });
 
   let sessionId: bigint | undefined;
-  let buffer: CurveSnapshotObserved[] = [];
+  const launches = new Map<string, Launch>();
+  let buffer: Pending[] = [];
   let failedAttempts = 0;
-  const described = new Set<string>();
   let snapshotsWritten = 0;
   let snapshotsDropped = 0;
   let snapshotsRefused = 0;
@@ -137,14 +168,28 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
     }
   };
 
+  const refuse = (snapshot: CurveSnapshotObserved, reason: string): void => {
+    snapshotsRefused += 1;
+    logger.warn({ mint: snapshot.mint, reason }, 'snapshot refused');
+  };
+
   return {
     startSession: () => {
       if (sessionId !== undefined) throw new Error('curve store: session already started');
       sessionId = BigInt(insertSession.run(clock.now().getTime()).lastInsertRowid);
     },
     endSession: (reason) => {
+      const id = requireSession();
       flush();
-      closeSession.run(clock.now().getTime(), reason, requireSession());
+      flush();
+      closeSession.run(
+        clock.now().getTime(),
+        reason,
+        snapshotsWritten,
+        snapshotsDropped,
+        snapshotsRefused,
+        id,
+      );
     },
     recordLaunch: (launch) => {
       insertLaunch.run(
@@ -154,27 +199,18 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
         launch.detectedAt.getTime(),
         requireSession(),
       );
+      const row = launchIdOf.get(launch.mint) as { id: bigint };
+      launches.set(launch.mint, { id: row.id, described: false });
     },
     recordSnapshot: (snapshot) => {
-      if (!fitsI64(snapshot.state)) {
-        snapshotsRefused += 1;
-        logger.warn({ mint: snapshot.mint }, 'snapshot reserve outside 64-bit range; refused');
-        return;
-      }
-      if (!described.has(snapshot.mint)) {
-        described.add(snapshot.mint);
-        describeCurve.run(
-          snapshot.curveAddress,
-          classifyBondingCurve(snapshot.state),
-          snapshot.state.quoteMint,
-          snapshot.mint,
-        );
-      }
-      buffer.push(snapshot);
-      if (buffer.length >= MAX_BATCH_ROWS) flush();
+      const launch = launches.get(snapshot.mint);
+      if (launch === undefined) return refuse(snapshot, 'no launch recorded for this mint');
+      if (!fitsColumns(snapshot)) return refuse(snapshot, 'value outside 64-bit range');
+      buffer.push({ launch, snapshot });
+      if (buffer.length >= MAX_BATCH_ROWS && failedAttempts === 0) flush();
     },
     recordTrackingEnded: (ended) => {
-      described.delete(ended.mint);
+      launches.delete(ended.mint);
       endLaunch.run(
         ended.curveAddress,
         ended.endedAt.getTime(),
@@ -187,8 +223,11 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
     recordMigration: (migration) => {
       insertMigration.run(migration.mint, migration.signature, migration.reportedAt.getTime());
     },
-    recordFeedGap: (feed, droppedAt, restoredAt) => {
-      insertFeedGap.run(requireSession(), feed, droppedAt.getTime(), restoredAt.getTime());
+    recordFeedDropped: (feed, at) => {
+      openFeedGap.run(requireSession(), feed, at.getTime());
+    },
+    recordFeedRestored: (feed, at) => {
+      closeFeedGap.run(at.getTime(), requireSession(), feed);
     },
     flush,
     start: async (signal) => {

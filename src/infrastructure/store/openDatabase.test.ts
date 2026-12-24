@@ -23,6 +23,7 @@ describe('openDatabase', () => {
 
     expect(db.pragma('auto_vacuum', { simple: true })).toBe(2n);
     expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
+    expect(db.pragma('foreign_keys', { simple: true })).toBe(1n);
     db.close();
   });
 
