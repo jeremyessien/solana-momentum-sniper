@@ -195,6 +195,38 @@ describe('checkBotWithRetries', () => {
     }
   });
 
+  test('ends a hung attempt at its timeout and tries again', async () => {
+    let calls = 0;
+    const result = await checkBotWithRetries(
+      {
+        getBotUsername: (signal) => {
+          calls++;
+          if (calls > 1) return Promise.resolve('moonbot');
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(networkDown()));
+          });
+        },
+      },
+      { sleep: async () => {}, signal: new AbortController().signal, attemptTimeoutMs: 20 },
+    );
+    expect(result).toEqual({ kind: 'ok', value: 'moonbot' });
+    expect(calls).toBe(2);
+  });
+
+  test('a shutdown during an attempt ends the check as aborted, even on the last attempt', async () => {
+    const controller = new AbortController();
+    const result = await checkBotWithRetries(
+      {
+        getBotUsername: async () => {
+          controller.abort();
+          throw networkDown();
+        },
+      },
+      { sleep: async () => {}, signal: controller.signal, delaysMs: [] },
+    );
+    expect(result).toEqual({ kind: 'err', error: { kind: 'aborted' } });
+  });
+
   test('stops when shutdown is asked for during a wait', async () => {
     const h = harness([networkDown(), 'never']);
     const result = await checkBotWithRetries(
