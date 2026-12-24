@@ -1,13 +1,10 @@
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import Database from 'better-sqlite3';
 import type { DetectedToken } from '../../shared/detectedToken.js';
 import type { StrategyEvaluationResult } from '../../shared/strategyEvaluationResult.js';
 import type { TokenTrackingClosed } from '../../shared/tokenTrackingClosed.js';
 import type { TokenTradeObserved } from '../../shared/tokenTradeObserved.js';
 import type { TokenWithFullContext } from '../../shared/tokenWithFullContext.js';
 import type { Logger } from '../logger/logger.js';
-import { applyMigrations } from './migrate.js';
+import { openDatabase } from './openDatabase.js';
 
 export type PruneResult = {
   readonly rowsDeleted: number;
@@ -28,8 +25,6 @@ export type CreateSqliteEventStoreDeps = {
   readonly logger: Logger;
 };
 
-const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'migrations');
-
 const stringifyPayload = (value: unknown): string =>
   JSON.stringify(value, (_key, val) => (typeof val === 'bigint' ? val.toString() : val));
 
@@ -44,17 +39,7 @@ const enrichmentStatusOf = (analysis: TokenWithFullContext): 'completed' | 'fail
   analysis.rugcheck.kind === 'ok' ? 'completed' : 'failed';
 
 export const createSqliteEventStore = (deps: CreateSqliteEventStoreDeps): EventStore => {
-  const db = new Database(deps.path);
-
-  db.pragma('journal_mode = WAL');
-  db.pragma('synchronous = NORMAL');
-  db.pragma('busy_timeout = 5000');
-  db.pragma('foreign_keys = ON');
-  db.pragma('cache_size = -20000');
-  db.pragma('auto_vacuum = INCREMENTAL');
-  db.defaultSafeIntegers(true);
-
-  applyMigrations({ db, migrationsDir: MIGRATIONS_DIR, logger: deps.logger });
+  const db = openDatabase({ path: deps.path, logger: deps.logger });
 
   const insertLifecycle = db.prepare(`
     INSERT INTO lifecycle_events
