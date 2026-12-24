@@ -21,6 +21,15 @@ is_loaded() { launchctl print "${DOMAIN}/${LABEL}" >/dev/null 2>&1; }
 
 is_running() { launchctl print "${DOMAIN}/${LABEL}" 2>/dev/null | grep -q $'^\tstate = running'; }
 
+# better-sqlite3 is compiled for one Node version, so a different node needs it rebuilt.
+NATIVE_STAMP=node_modules/.moonscout-native-node-version
+rebuild_native_if_node_changed() {
+  [[ "$(cat "${NATIVE_STAMP}" 2>/dev/null || true)" == "$(node -v)" ]] && return 0
+  echo "== rebuilding better-sqlite3 for node $(node -v)"
+  pnpm rebuild better-sqlite3 || return 1
+  node -v >"${NATIVE_STAMP}"
+}
+
 stop_agent() {
   if ! is_loaded; then
     return 0
@@ -63,6 +72,7 @@ install_agent() {
     [[ "${path}" != *[\&\<\>]* ]] || die "paths with &, < or > are not supported: ${path}"
   done
   chmod 600 "${env_file}"
+  (cd "${run_dir}" && rebuild_native_if_node_changed) || die "could not build better-sqlite3 for $(node -v)"
 
   mkdir -p "$(dirname "${PLIST}")"
   # caffeinate keeps the Mac from idle-sleeping while the bot runs, passes launchd's
@@ -138,10 +148,11 @@ update_checkout() {
     git checkout --detach "${target}" || exit 1
     echo "== building $(git rev-parse --short HEAD) (${target}) with node $(node -v)"
     pnpm install --frozen-lockfile || exit 1
+    rebuild_native_if_node_changed || exit 1
     # Type-check without writing, so a broken ref leaves dist as it was.
     pnpm exec tsc --noEmit -p tsconfig.build.json || exit 1
     pnpm build || exit 1
-  ) || die "update failed; the bot was not restarted and is still on its previous build"
+  ) || die "update failed; the bot was not restarted. Fix the cause and run update again before it restarts, because the files on disk may be half updated"
   # Modules are loaded at start, so the running bot is unaffected until this restart.
   if is_running; then
     stop_agent
@@ -151,7 +162,7 @@ update_checkout() {
 
 status_agent() {
   if is_loaded; then
-    launchctl print "${DOMAIN}/${LABEL}" | grep -E '^\s+(state|pid|last exit code|runs) =' || true
+    launchctl print "${DOMAIN}/${LABEL}" | grep -E $'^\t(state|pid|last exit code|runs) =' || true
   else
     echo "not running (stopped or not installed)"
   fi

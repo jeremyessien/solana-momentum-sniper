@@ -1,5 +1,6 @@
-import { cpSync } from 'node:fs';
+import { cpSync, rmSync } from 'node:fs';
 
-cpSync('src/infrastructure/store/migrations', 'dist/infrastructure/store/migrations', {
-  recursive: true,
-});
+const target = 'dist/infrastructure/store/migrations';
+// The migrator reads every file here, so one left over from an earlier build would still run.
+rmSync(target, { recursive: true, force: true });
+cpSync('src/infrastructure/store/migrations', target, { recursive: true });

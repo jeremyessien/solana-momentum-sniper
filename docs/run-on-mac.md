@@ -28,7 +28,7 @@ Secrets stay in the repo's `.env`, which the bot reads at start. Install sets th
 - Status: `deploy/macos/launch-agent.sh status`
 - Stop: `deploy/macos/launch-agent.sh stop`. It stays stopped until `start` or the next login.
 - Start: `deploy/macos/launch-agent.sh start`. This also works if the bot exited on its own.
-- Run newer code: `deploy/macos/launch-agent.sh update ~/Projects/moonscout-run <ref>`. A branch name means the version fetched from GitHub when there is one. It type-checks and builds while the bot keeps running, then restarts the bot. If anything fails, the bot stays on its previous build.
+- Run newer code: `deploy/macos/launch-agent.sh update ~/Projects/moonscout-run <ref>`. A branch name means the version fetched from GitHub when there is one. It type-checks and builds while the bot keeps running, then restarts the bot if it was running. It also rebuilds the SQLite module when the Node version changed. If a step fails, the bot isn't restarted and keeps running the code it already loaded, but the files on disk may be half updated. Fix the cause and run update again before the bot next restarts.
 - Log: `tail -f ~/moonscout-data/observer.log`
 - Remove it: `deploy/macos/launch-agent.sh uninstall`. The data folder is left alone.
 
