@@ -386,8 +386,16 @@ export const createProgramSubscriptionConnection = (
         running = false;
       }
     },
+    // Asking again for a wanted key resends it if nothing is pending or confirmed, which is how a
+    // subscribe whose send failed gets retried.
     subscribe: (key) => {
-      if (wanted.has(key)) return;
+      const socket = live;
+      if (
+        wanted.has(key) &&
+        (socket === undefined || socket.pendingKeys.has(key) || socket.subscriptionIdByKey.has(key))
+      ) {
+        return;
+      }
       wanted.add(key);
       if (live !== undefined) {
         try {

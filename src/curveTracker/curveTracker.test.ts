@@ -252,6 +252,24 @@ describe('tracking', () => {
     await h.stop();
   });
 
+  test('an ended curve is not a new launch while its block is watched, however long ago it ended', async () => {
+    const h = setup();
+    h.tracker.handleNotification({ curveAddress: CURVE_A, slot: CREATED, dataBase64: slice() });
+    await h.advance(TRACKING_WINDOW_MS);
+    await h.advance(3 * TRACKING_WINDOW_MS);
+    h.tracker.handleNotification({ curveAddress: CURVE_A, slot: LAST_LATE, dataBase64: slice() });
+    await h.advance(SWEEP_INTERVAL_MS);
+    h.tracker.handleNotification({ curveAddress: CURVE_A, slot: TOO_OLD, dataBase64: slice() });
+    expect(h.tracker.stats().ignored).toBe(0);
+    // Once its block is too old, the next sweep forgets it, and it's ignored as any old curve is.
+    await h.advance(SWEEP_INTERVAL_MS);
+    h.tracker.handleNotification({ curveAddress: CURVE_A, slot: TOO_OLD + 1n, dataBase64: slice() });
+
+    expect(h.of('launch')).toHaveLength(1);
+    expect(h.tracker.stats().ignored).toBe(1);
+    await h.stop();
+  });
+
   test('stopping ends every tracked curve as stopped and ignores anything after', async () => {
     const h = setup();
     h.tracker.handleNotification({ curveAddress: CURVE_A, slot: CREATED, dataBase64: slice() });

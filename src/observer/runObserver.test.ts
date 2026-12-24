@@ -166,7 +166,12 @@ const setup = (
           queueMicrotask(() => emit({ jsonrpc: '2.0', id: request.id, result: id }));
         }
       },
-      close: () => order.push('helius socket closed'),
+      close: () => {
+        const ended = db
+          .prepare('SELECT count(*) AS n FROM launches WHERE end_reason IS NOT NULL')
+          .get() as { n: bigint };
+        order.push(`helius socket closed with ${ended.n} launches ended`);
+      },
       on: (listener) => listeners.add(listener),
       off: (listener) => listeners.delete(listener),
     };
@@ -357,7 +362,7 @@ describe('a normal run', () => {
     await settle();
     await h.stop();
 
-    expect(h.order).toEqual(['helius socket closed', 'observer stopped']);
+    expect(h.order).toEqual(['helius socket closed with 1 launches ended', 'observer stopped']);
     expect(h.rows('SELECT end_reason FROM launches')).toEqual([{ end_reason: 'stopped' }]);
     expect(h.pendingTimers()).toBe(0);
   });

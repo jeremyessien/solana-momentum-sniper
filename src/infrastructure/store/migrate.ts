@@ -28,7 +28,7 @@ export class MigrationError extends Error {
 }
 
 const FILENAME_PATTERN = /^(\d{4})_([a-z0-9_]+)\.sql$/;
-const FOREIGN_KEYS_OFF = '-- migrate: foreign_keys=off\n';
+const FOREIGN_KEYS_OFF = /^-- migrate: foreign_keys=off\r?\n/;
 
 export const parseMigrations = (filenames: readonly string[]): readonly ParsedMigration[] => {
   const parsed: ParsedMigration[] = [];
@@ -107,7 +107,7 @@ export const applyMigrations = (deps: {
     const sql = readFileSync(join(deps.migrationsDir, migration.filename), 'utf8');
     // SQLite ignores the foreign_keys pragma inside a transaction, so a migration that rebuilds a
     // referenced table asks for it to be off around the transaction and is checked before commit.
-    const foreignKeysOff = sql.startsWith(FOREIGN_KEYS_OFF);
+    const foreignKeysOff = FOREIGN_KEYS_OFF.test(sql);
     const foreignKeysWere = deps.db.pragma('foreign_keys', { simple: true });
     if (foreignKeysOff) deps.db.pragma('foreign_keys = OFF');
     try {

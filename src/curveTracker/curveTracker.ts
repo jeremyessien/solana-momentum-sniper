@@ -84,9 +84,10 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
   const { clock, fetchAccounts, emit } = config;
   const windowMs = config.trackingWindowMs ?? TRACKING_WINDOW_MS;
   const byCurve = new Map<string, TrackedCurve>();
-  // Ended curves keep trading while their block is still subscribed; this stops them being picked
-  // up again as late launches. Kept for a window, after which they are too old to qualify anyway.
-  const endedAtMs = new Map<string, number>();
+  // Ended curves keep trading while their block is still watched; this stops them being picked up
+  // again as late launches. Each is kept, by its block, until that block is too old to qualify.
+  const endedInBlock = new Map<string, bigint>();
+  let latestSlot: bigint | undefined;
   const failedCurves = new Set<string>();
   const backfillQueue = new Set<bigint>();
   let backfilling = false;
@@ -109,7 +110,7 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
   const end = (curve: TrackedCurve, reason: CurveTrackingEndReason): void => {
     if (byCurve.get(curve.curveAddress) !== curve) return;
     byCurve.delete(curve.curveAddress);
-    endedAtMs.set(curve.curveAddress, clock.monotonicMs());
+    endedInBlock.set(curve.curveAddress, curve.block);
     send({
       type: 'ended',
       ended: {
@@ -170,8 +171,9 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
   const handleNotification = (notification: CurveNotification): void => {
     if (stopped) return;
     const { curveAddress, slot, dataBase64 } = notification;
+    if (latestSlot === undefined || slot > latestSlot) latestSlot = slot;
     const tracked = byCurve.get(curveAddress);
-    if (tracked === undefined && endedAtMs.has(curveAddress)) return;
+    if (tracked === undefined && endedInBlock.has(curveAddress)) return;
     if (dataBase64 === null) {
       failed(curveAddress, tracked, { kind: 'too_short', length: 0 }, 0);
       return;
@@ -265,8 +267,10 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
     for (const curve of [...byCurve.values()]) {
       if (nowMs - curve.startedAtMs >= windowMs) end(curve, 'window_elapsed');
     }
-    for (const [curveAddress, atMs] of endedAtMs) {
-      if (nowMs - atMs >= windowMs) endedAtMs.delete(curveAddress);
+    if (latestSlot === undefined) return;
+    const oldest = oldestWatchedBlock(latestSlot);
+    for (const [curveAddress, block] of endedInBlock) {
+      if (block < oldest) endedInBlock.delete(curveAddress);
     }
   };
 

@@ -667,6 +667,23 @@ describe('reconnecting', () => {
     await harness.stop();
   });
 
+  test('asking again for a key whose send failed sends it; once confirmed, asking again sends nothing', async () => {
+    const harness = setup();
+    await openWith(harness);
+    harness.failNextSend();
+    harness.connection.subscribe(BLOCK_A);
+    expect(harness.socket(0).requests()).toEqual([]);
+
+    harness.connection.subscribe(BLOCK_A);
+    const request = harness.subscribeRequestFor(0, BLOCK_A);
+    harness.socket(0).reply(request.id, { result: 11 });
+    harness.connection.subscribe(BLOCK_A);
+
+    expect(harness.socket(0).requests()).toHaveLength(1);
+    expect(harness.events.at(-1)).toEqual({ type: 'subscribed', key: BLOCK_A });
+    await harness.stop();
+  });
+
   test('a failure to send subscriptions on open reconnects', async () => {
     const harness = setup({ failSend: true });
     harness.connection.subscribe(BLOCK_A);

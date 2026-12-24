@@ -125,6 +125,7 @@ A curve stops being tracked when either:
 - The gap is recorded in `feed_gaps`.
 - Tracked curves are read once in batches of 100, which is the existing backfill.
 - Curves created during the gap appear as late launches when they next trade.
+- After a restart, a curve that was still tracked is picked up again as late when it next trades. It keeps its first row, its snapshot and failure counts add up, and the restart itself shows as the gap between two sessions.
 
 ## Changes
 

@@ -165,7 +165,23 @@ referenceSocket?.close();
 
 // Classify every created curve from its account as it is now.
 const readAccounts = createFetchAccounts(endpoints.http);
-const curves = [...created.keys()];
+type LaunchRow = {
+  curve_address: string;
+  detection: string;
+  creation_slot: bigint;
+  detected_at_ms: bigint;
+};
+const launches = new Map(
+  (
+    db
+      .prepare(
+        "SELECT curve_address, detection, creation_slot, detected_at_ms FROM launches WHERE detection <> 'pumpportal'",
+      )
+      .all() as LaunchRow[]
+  ).map((row) => [row.curve_address, row]),
+);
+// Every recorded curve is classified too, so late launches from before the run are checked.
+const curves = [...new Set([...created.keys(), ...launches.keys()])];
 const classOf = new Map<string, { kind: string; creationSlot?: bigint }>();
 for (let i = 0; i < curves.length; i += 100) {
   const batch = curves.slice(i, i + 100);
@@ -192,21 +208,6 @@ let pdaMismatches = 0;
 for (const [curve, { mint }] of created)
   if ((await curveAddressOf(mint)) !== curve) pdaMismatches += 1;
 
-type LaunchRow = {
-  curve_address: string;
-  detection: string;
-  creation_slot: bigint;
-  detected_at_ms: bigint;
-};
-const launches = new Map(
-  (
-    db
-      .prepare(
-        "SELECT curve_address, detection, creation_slot, detected_at_ms FROM launches WHERE detection <> 'pumpportal'",
-      )
-      .all() as LaunchRow[]
-  ).map((row) => [row.curve_address, row]),
-);
 const snapshotsBySource = Object.fromEntries(
   (
     db.prepare('SELECT source, count(*) AS n FROM curve_snapshots GROUP BY 1').all() as {
@@ -245,9 +246,15 @@ const tally = (rows: typeof judged): Record<string, number> => {
 const slotAgrees = steady.filter(
   ([curve, c]) => launches.get(curve)?.creation_slot === c.slot,
 ).length;
-const notStandard = [...launches.keys()].filter(
-  (curve) => classOf.has(curve) && classOf.get(curve)?.kind !== 'standard',
-);
+const notStandard = [...launches.keys()].filter((curve) => classOf.get(curve)?.kind !== 'standard');
+// About 90 creates a minute, so a quiet minute means the reference socket stalled.
+const quietReferenceMinutes: number[] = [];
+for (let minute = 0; minute < Math.floor(endMs / 60_000); minute += 1) {
+  const from = minute * 60_000;
+  if (![...created.values()].some((c) => c.atMs >= from && c.atMs < from + 60_000)) {
+    quietReferenceMinutes.push(minute);
+  }
+}
 // Late launches can predate the run, so only launches found at creation must be in the logs.
 const notCreated = [...launches.values()].filter(
   (row) =>
@@ -302,7 +309,8 @@ const checks = {
     unreadEvents.length === 0 && pdaMismatches === 0,
   'the cut was recorded as one gap and closed': gaps.length === 1 && gap?.restored_at_ms !== null,
   'tracked curves were read back after the cut': (snapshotsBySource['backfill'] ?? 0) > 0,
-  'the reference stayed connected': referenceGaps.length === 0,
+  'the reference stayed connected and saw creates every minute':
+    referenceGaps.length === 0 && quietReferenceMinutes.length === 0,
   'Helius cost projects under 70% of the free credits': share !== undefined && share < 0.7,
 };
 console.log(
@@ -317,6 +325,7 @@ console.log(
     missedOutsideGap: steady.filter(([curve]) => !launches.has(curve)).map(([curve]) => curve),
     creationSlotAgrees: slotAgrees,
     recordedNotStandard: notStandard,
+    quietReferenceMinutes,
     recordedNotInLogs: notCreated.map((row) => row.curve_address),
     snapshotsBySource,
     gapMs: gapFrom === undefined || gapTo === undefined ? null : gapTo - gapFrom,

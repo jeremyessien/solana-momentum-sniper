@@ -49,7 +49,7 @@ describe('blocks', () => {
     expect(blockOf(485_416_057n)).toBe(1_896_156n);
   });
 
-  test('the watched blocks run from 20 behind the current one to 2 ahead', () => {
+  test('the watched blocks run from BLOCKS_BEHIND behind the current one to BLOCKS_AHEAD ahead', () => {
     const blocks = watchedBlocks(485_416_057n);
     expect(blocks).toHaveLength(Number(BLOCKS_BEHIND + BLOCKS_AHEAD + 1n));
     expect(blocks[0]).toBe(1_896_156n - BLOCKS_BEHIND);

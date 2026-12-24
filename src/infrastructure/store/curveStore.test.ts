@@ -551,6 +551,31 @@ describe('launches', () => {
     });
   });
 
+  test('a curve tracked again after a restart keeps its row and adds up its counts', () => {
+    const h = started();
+    const f = h.tracked('standard_traded');
+    h.store.recordTrackingEnded({
+      ...endedOf(f),
+      reason: 'stopped',
+      snapshots: 40,
+      decodeFailures: 1,
+    });
+    h.store.recordLaunch({ ...launchOf(f), internalId: 'second', detection: 'late' });
+    h.store.recordSnapshot(snapshotOf(f, 9n));
+    h.store.recordTrackingEnded({ ...endedOf(f), snapshots: 25, decodeFailures: 0 });
+    h.store.flush();
+
+    expect(h.db.prepare('SELECT count(*) AS n FROM launches').get()).toEqual({ n: 1n });
+    expect(h.launchRow(f.curveAddress)).toMatchObject({
+      internal_id: `id-${f.name}`,
+      detection: 'created',
+      end_reason: 'window_elapsed',
+      snapshots_emitted: 65n,
+      decode_failures: 1n,
+    });
+    expect(h.count('curve_snapshots')).toBe(1n);
+  });
+
   test('once tracking ends the coin is let go, and a late snapshot is refused', () => {
     const h = started();
     const f = h.tracked('standard_traded');

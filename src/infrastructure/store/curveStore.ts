@@ -90,9 +90,12 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
   const describeCurve = db.prepare(
     'UPDATE launches SET curve_class = ?, quote_mint = ? WHERE id = ?',
   );
+  // A curve picked up again after a restart adds to its row; the restart itself shows in sessions.
   const endLaunch = db.prepare(`
     UPDATE launches
-       SET ended_at_ms = ?, end_reason = ?, snapshots_emitted = ?, decode_failures = ?
+       SET ended_at_ms = ?, end_reason = ?,
+           snapshots_emitted = coalesce(snapshots_emitted, 0) + ?,
+           decode_failures = coalesce(decode_failures, 0) + ?
      WHERE curve_address = ?
   `);
   const insertSnapshot = db.prepare(`

@@ -23,6 +23,7 @@ export type CurveAccount = {
 export type CurveAccountError =
   | BondingCurveDecodeError
   | { readonly kind: 'no_creation_slot'; readonly length: number }
+  | { readonly kind: 'wrong_slice_length'; readonly length: number }
   | { readonly kind: 'not_zstd' };
 
 const addressDecoder = getAddressDecoder();
@@ -40,7 +41,11 @@ export const decodeCurveAccount = (data: Uint8Array): Result<CurveAccount, Curve
   });
 };
 
+// A slice of any other length would decode out of line, if Helius ever ignored the dataSlice.
 export const decodeCurveSlice = (slice: Uint8Array): Result<CurveAccount, CurveAccountError> => {
+  if (slice.length !== CURVE_SLICE.length) {
+    return err({ kind: 'wrong_slice_length', length: slice.length });
+  }
   const data = new Uint8Array(CURVE_SLICE.offset + slice.length);
   data.set(BONDING_CURVE_DISCRIMINATOR, 0);
   data.set(slice, CURVE_SLICE.offset);
@@ -52,7 +57,7 @@ export const decodeZstdCurveSlice = (
 ): Result<CurveAccount, CurveAccountError> => {
   let slice: Uint8Array;
   try {
-    slice = zstdDecompressSync(Buffer.from(dataBase64, 'base64'));
+    slice = zstdDecompressSync(Buffer.from(dataBase64, 'base64'), { maxOutputLength: 4_096 });
   } catch {
     return err({ kind: 'not_zstd' });
   }

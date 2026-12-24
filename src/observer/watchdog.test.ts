@@ -66,10 +66,10 @@ describe('no launches', () => {
     ]);
   });
 
-  test('stays silent while no creation block is subscribed, since nothing could arrive', () => {
-    expect(
-      run([healthy(NO_LAUNCHES_MS * 3, { lastCreatedLaunchAtMs: undefined, blocks: 0 })]),
-    ).toEqual([[]]);
+  test('fires even when no creation block is subscribed, since that is never healthy', () => {
+    expect(run([healthy(NO_LAUNCHES_MS, { lastCreatedLaunchAtMs: undefined, blocks: 0 })])).toEqual(
+      [['🚨 no new curve seen in its creation slot for 10 min']],
+    );
   });
 
   test('stays silent while Helius itself is down, since that alarm covers it', () => {
@@ -96,10 +96,10 @@ describe('no notifications', () => {
     ]);
   });
 
-  test('says nothing when no block is subscribed yet', () => {
-    expect(run([healthy(NO_NOTIFICATIONS_MS * 5, { lastNotificationAtMs: 0, blocks: 0 })])).toEqual(
-      [[]],
-    );
+  test('fires when no block is subscribed, saying so', () => {
+    expect(run([healthy(NO_NOTIFICATIONS_MS, { lastNotificationAtMs: 0, blocks: 0 })])).toEqual([
+      ['🚨 0 creation blocks subscribed but no Helius update for 3 min'],
+    ]);
   });
 });
 
@@ -237,12 +237,11 @@ describe('data errors', () => {
 });
 
 describe('refused subscriptions', () => {
-  test('refusals raise an alarm even when nothing else goes quiet', () => {
-    const refused = { blocks: 0, lastNotificationAtMs: undefined };
+  test('refusals are reported at most once an hour, with the count since the last report', () => {
     const messages = run([
-      healthy(MIN, { ...refused, refusedSubscriptions: 3 }),
-      healthy(2 * MIN, { ...refused, refusedSubscriptions: 40 }),
-      healthy(MIN + DATA_ERROR_REPEAT_MS, { ...refused, refusedSubscriptions: 900 }),
+      healthy(MIN, { refusedSubscriptions: 3 }),
+      healthy(2 * MIN, { refusedSubscriptions: 40 }),
+      healthy(MIN + DATA_ERROR_REPEAT_MS, { refusedSubscriptions: 900 }),
     ]);
 
     expect(messages).toEqual([
@@ -308,23 +307,6 @@ describe('when a check cannot be judged', () => {
       [],
       [],
       ['🚨 no new curve seen in its creation slot for 10 min'],
-    ]);
-  });
-
-  test('a stretch with no block subscribed does not count as Helius silence', () => {
-    const messages = run([
-      healthy(35 * MIN, { lastNotificationAtMs: undefined, blocks: 0 }),
-      healthy(35 * MIN + 30_000, { lastNotificationAtMs: undefined, blocks: 23 }),
-      healthy(35 * MIN + 30_000 + NO_NOTIFICATIONS_MS, {
-        lastNotificationAtMs: undefined,
-        blocks: 23,
-      }),
-    ]);
-
-    expect(messages).toEqual([
-      [],
-      [],
-      ['🚨 23 creation blocks subscribed but no Helius update for 3 min'],
     ]);
   });
 

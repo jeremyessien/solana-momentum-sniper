@@ -195,6 +195,14 @@ describe('applyMigrations', () => {
       expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
     });
 
+    test('the directive works in a file with Windows line endings', () => {
+      writeMigration(dir, '0002_rebuild.sql', rebuild('').replaceAll('\n', '\r\n'));
+
+      applyMigrations({ db, migrationsDir: dir, logger: silentLogger });
+
+      expect(readUserVersion(db)).toBe(2);
+    });
+
     test('a database that had foreign keys off keeps them off', () => {
       db.pragma('foreign_keys = OFF');
       writeMigration(dir, '0002_rebuild.sql', rebuild(''));

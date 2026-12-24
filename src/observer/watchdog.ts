@@ -78,7 +78,7 @@ type Check = {
   readonly cleared: string;
 };
 
-// While a check can't be judged (Helius is down, no block is subscribed) the quiet time restarts
+// While Helius is down the checks can't be judged, and the quiet time restarts
 // once it can be judged again, so an outage doesn't count as silence.
 const nextWatch = (previous: Watch, suppressed: boolean, nowMs: number): Watch => {
   if (suppressed) return { sinceMs: undefined, suppressed: true };
@@ -127,7 +127,9 @@ export const evaluateWatchdog = (
       ? projectedFreeTierShare((credits - oldest.credits) / windowMs)
       : undefined;
 
-  const blind = o.heliusDownSinceMs !== undefined || o.blocks === 0;
+  // No subscribed block is never healthy once running (a slot read that keeps failing, or every
+  // block refused), so it counts as silence rather than as a reason not to judge.
+  const blind = o.heliusDownSinceMs !== undefined;
   const launchWatch = nextWatch(state.launchWatch, blind, o.nowMs);
   const notificationWatch = nextWatch(state.notificationWatch, blind, o.nowMs);
   const quietFor = (lastAtMs: number | undefined, watch: Watch): number =>

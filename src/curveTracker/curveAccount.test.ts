@@ -80,6 +80,23 @@ describe('decodeCurveSlice', () => {
     }
   });
 
+  test('a slice of any other length is refused rather than decoded out of line', () => {
+    const data = bytesOf('standard_traded');
+    expect(decodeCurveSlice(data)).toEqual({
+      kind: 'err',
+      error: { kind: 'wrong_slice_length', length: data.length },
+    });
+  });
+
+  test('a compressed frame that inflates past 4 KB is refused', () => {
+    expect(
+      decodeZstdCurveSlice(zstdCompressSync(Buffer.alloc(100_000)).toString('base64')),
+    ).toEqual({
+      kind: 'err',
+      error: { kind: 'not_zstd' },
+    });
+  });
+
   test('zstd-compressed slices decode the same, and anything else is refused', () => {
     const data = bytesOf('standard_traded');
     const slice = data.subarray(CURVE_SLICE.offset, CURVE_SLICE.offset + CURVE_SLICE.length);
