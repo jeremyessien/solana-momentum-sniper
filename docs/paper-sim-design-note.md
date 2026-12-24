@@ -83,6 +83,30 @@ The fee figures were first taken from secondary sources (cryptoslate.com, smithi
 3. **Data before judging: at least 3 days, and at least 100 trades per rule in the judging part.** The first 60% of the time is for choosing parameters, the last 40% for judging them. Coin count isn't the limit: the first hour on the Mac saw about 77 standard coins an hour, roughly 1,850 a day. What limits it is how many coins a rule actually trades. Of those first 90 coins, 56% reached 30% progress, 17% reached 50% and 8% reached 70% (only 7 coins, so a rough figure), so a rule that buys late may need more than 3 days to reach 100 trades. A rule short of 100 waits for more data.
 4. **A forward check before any real money.** A rule that looks profitable is run again, unchanged, on the days after the first judgement, which it has never seen. It goes to the capped pilot only if it still clears costs there. These first 3 days fall over Christmas, and memecoin profits come from a few big winners that a short window can miss or catch by luck, so the second check isn't optional.
 
+## Amended for chain detection, 24 December 2026
+
+Launches have come from the chain since #80, which changes what the simulator should read and how it models time. These points replace the matching parts above.
+
+- **Only coins found at their creation slot are traded.** That's `detection = 'created'`. PumpPortal rows missed 41 to 61% of standard launches, the busiest among them (#79). `late` rows are coins first seen after a restart or reconnect, and they're only found if someone trades them again afterwards, so dead coins are missing from them. Both would flatter a rule. They're counted in the report and not traded.
+- **A coin's data runs from its first snapshot to 30 minutes after it was detected**, the tracker's window. A rule may only enter while its longest hold and the fill latency still end inside that window, so no trade is cut short by the window. Snapshots after the window (a coin tracked again after a restart) are ignored.
+- **Latency is time, not slots.** Slots run at about 0.22 s, not 0.4 s. A decision at observed time t fills at the coin's latest snapshot observed at or before t + latency. That's the same as a slot-based fill because, within a coin, observed order and slot order agree: 21,234 of 21,234 consecutive pairs on the Mac's data. Notifications arrive 1 slot behind the tip at the median and 2 at p99 (598 notifications over 2 minutes). Latencies are 450, 900 and 1,800 ms, about 2, 4 and 8 slots. The headline is 900 ms.
+- **Rules decide when a snapshot arrives**, as a live bot reacting to updates would. The one timer is the longest hold. A rule sees only the current time, the launch time, the current progress and the progress at an earlier moment it names. It can't ask about a later moment, so it can't look ahead.
+- **One trade per coin per rule.** Entering again after an exit would make trades on the same coin depend on each other.
+- **Our buy is kept in the curve until we sell.** Other traders' net token flow is taken as recorded. Since curve trades keep vToken × vQuote constant, the sell is priced on the recorded state with our tokens taken out and the quote side scaled to keep the product. With no trades in between, that gives back our buy, less rounding. Selling into the recorded state instead would charge our price impact twice. How others would have reacted to our buy is still ignored, which is optimistic.
+- **The curve ends for us before it ends on record.** With our tokens out, the curve would have sold out as soon as others had bought all but what we hold. From the fill to the sell's fill, a state like that counts as graduation, even if others sold back down afterwards. A buy for more than the curve has left takes the rest and completes it, so it's held through graduation, charged the whole budget.
+- **Take-profit counts from the state the buy filled on.** The bot knows that once the buy lands, and exits are only considered after that.
+- **Data holes are the time between sessions and Helius gaps.** A gap never restored, in a session that crashed, ends where that session's data ends. A trade whose time from decision to exit fill touches one is reported as a gap trade, and the headline values it at zero.
+- **Transaction cost: 150,000 lamports per transaction.** On 24 recent Pump buys and sells, fees were 20,000 lamports at the median for buys, 42,374 for sells, and 146,597 at p90 for sells. 2 of the 24 paid a Jito tip. At 0.1 SOL this is 0.15% per side, small next to the 1.25% curve fee.
+- **Progress** is the share of `initialRealTokenReserves` (793.1M tokens) sold. Every live snapshot on the Mac's data so far has vToken − realToken equal to 279.9M tokens, the constant this assumes.
+
+The grids are fixed here, before any results:
+
+- Blind entry: hold 30 s, 1, 2, 5 or 10 minutes (5 settings).
+- Progress threshold: enter when progress is at least 10, 20 or 30% within 60 or 180 s of launch. Exit at +15 or +30 progress points, a 20 or 40% loss on the sale value, or after 2 or 10 minutes (48 settings).
+- Speed: enter when progress rose at least 5, 10 or 20 points over the last 10 or 30 s, once the coin is that old. Same exits (48 settings).
+
+That's 101 settings, each run at three latencies. Each summary gives the median, p10, p90 and the mean of the worst 10% of trades, and flags a positive total that its 5 best trades alone account for. Settings are chosen on the first 60% of the time, by total result at 900 ms among settings with at least 30 trades there. Only the best setting of each family is shown on the last 40%.
+
 ## What comes after
 
 If a rule survives v0 out of sample, the next stage is a live paper trader running that one rule next to the observer, recording what it would have done in real time. Real money comes only after that agrees with v0.
