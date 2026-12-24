@@ -50,9 +50,12 @@ export type CurveSubscriptions = {
 
 export type FetchedAccount = { readonly slot: bigint; readonly dataBase64: string | null };
 
-// Must time out on its own: a read that never settles holds up that coin's first read.
+export type CurveReadSource = 'initial_read' | 'backfill';
+
+// Must time out on its own: reads go out one at a time, so a read that never settles holds up the rest.
 export type FetchCurveAccounts = (
   addresses: readonly string[],
+  source: CurveReadSource,
 ) => Promise<ReadonlyMap<string, FetchedAccount>>;
 
 export type CurveTrackerStats = {
@@ -159,13 +162,13 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
 
   const readAccounts = async (
     addresses: readonly string[],
-    source: 'initial_read' | 'backfill',
+    source: CurveReadSource,
   ): Promise<void> => {
     for (let i = 0; i < addresses.length; i += BACKFILL_BATCH_SIZE) {
       const batch = addresses.slice(i, i + BACKFILL_BATCH_SIZE);
       let accounts: ReadonlyMap<string, FetchedAccount>;
       try {
-        accounts = await fetchAccounts(batch);
+        accounts = await fetchAccounts(batch, source);
       } catch {
         readFailures += 1;
         continue;
@@ -182,15 +185,9 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
     }
   };
 
-  const readInBackground = (addresses: readonly string[], source: 'initial_read' | 'backfill') => {
-    readAccounts(addresses, source).catch(() => {
-      readFailures += 1;
-    });
-  };
-
-  // One read in flight at a time: confirmations that arrive meanwhile share the next call, which
-  // keeps a reconnect burst far below the provider's request rate limit.
-  const queuedReads = new Map<string, 'initial_read' | 'backfill'>();
+  // Every read goes through here, one call in flight at a time: whatever is queued meanwhile shares
+  // the next call, which keeps a reconnect burst far below the provider's request rate limit.
+  const queuedReads = new Map<string, CurveReadSource>();
   let draining = false;
   const drainReads = async (): Promise<void> => {
     draining = true;
@@ -250,16 +247,14 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
 
   const sweep = (): void => {
     const nowMs = clock.monotonicMs();
-    const retries: string[] = [];
     for (const curve of [...byCurve.values()]) {
       if (nowMs - curve.startedAtMs >= windowMs) {
         end(curve, 'window_elapsed');
       } else if (curve.confirmed && curve.snapshots === 0 && curve.initialReadsLeft > 0) {
         curve.initialReadsLeft -= 1;
-        retries.push(curve.curveAddress);
+        queueRead(curve);
       }
     }
-    if (retries.length > 0) readInBackground(retries, 'initial_read');
   };
 
   const handle = (event: AccountSubscriptionEvent): void => {

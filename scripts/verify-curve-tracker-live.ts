@@ -6,9 +6,11 @@ import {
   curveProgressBps,
 } from '../src/curveTracker/curveProgress.js';
 import {
+  type CurveReadSource,
   type CurveSnapshotObserved,
   type CurveTrackingEnded,
   createCurveTracker,
+  type FetchCurveAccounts,
   type FetchedAccount,
 } from '../src/curveTracker/curveTracker.js';
 import { classifyBondingCurve } from '../src/curveTracker/decodeBondingCurve.js';
@@ -96,7 +98,11 @@ const rawFrameByMint = new Map<string, string>();
 const emptyFirstRead = new Set<string>();
 const firstReadDone = new Set<string>();
 const resubscribes: { atMs: number; addresses: readonly string[] }[] = [];
-const completedReads: { startedAtMs: number; addresses: readonly string[] }[] = [];
+const completedReads: {
+  startedAtMs: number;
+  source: CurveReadSource;
+  addresses: readonly string[];
+}[] = [];
 let droppedAtMs: number | undefined;
 let liveSocket: RpcSocket | undefined;
 
@@ -106,10 +112,9 @@ const connectAndRemember: ConnectRpcSocket = (url) => {
   return socket;
 };
 
-const fetchAccounts = async (
+const readCurveAccounts = async (
   addresses: readonly string[],
 ): Promise<Map<string, FetchedAccount>> => {
-  const startedAtMs = elapsedMs();
   const response = await rpc
     .getMultipleAccounts(addresses as Address[], { encoding: 'base64', commitment: 'confirmed' })
     .send({ abortSignal: AbortSignal.timeout(RPC_TIMEOUT_MS) });
@@ -117,13 +122,21 @@ const fetchAccounts = async (
   addresses.forEach((curve, index) => {
     const value = response.value[index];
     const dataBase64 = value === null || value === undefined ? null : value.data[0];
-    if (!firstReadDone.has(curve)) {
-      firstReadDone.add(curve);
-      if (dataBase64 === null) emptyFirstRead.add(curve);
-    }
     result.set(curve, { slot: response.context.slot, dataBase64 });
   });
-  completedReads.push({ startedAtMs, addresses: [...addresses] });
+  return result;
+};
+
+// Only the tracker's own reads are recorded; the end-of-run check reads through readCurveAccounts.
+const fetchAccounts: FetchCurveAccounts = async (addresses, source) => {
+  const startedAtMs = elapsedMs();
+  const result = await readCurveAccounts(addresses);
+  for (const curve of addresses) {
+    if (firstReadDone.has(curve)) continue;
+    firstReadDone.add(curve);
+    if ((result.get(curve)?.dataBase64 ?? null) === null) emptyFirstRead.add(curve);
+  }
+  completedReads.push({ startedAtMs, source, addresses: [...addresses] });
   return result;
 };
 
@@ -220,7 +233,7 @@ const notifiedCurves = new Set(
 const readInBatches = async (curves: readonly string[]): Promise<Map<string, FetchedAccount>> => {
   const merged = new Map<string, FetchedAccount>();
   for (let i = 0; i < curves.length; i += 100) {
-    for (const [curve, account] of await fetchAccounts(curves.slice(i, i + 100))) {
+    for (const [curve, account] of await readCurveAccounts(curves.slice(i, i + 100))) {
       merged.set(curve, account);
     }
   }
@@ -265,7 +278,9 @@ const resumedAcrossDrop = new Set(
 );
 const backfilledAfterDrop = snapshots.filter((s, i) => s.source === 'backfill' && after(i)).length;
 const readAfterReconnect = new Set(
-  completedReads.filter((r) => r.startedAtMs >= reconnectAtMs).flatMap((r) => r.addresses),
+  completedReads
+    .filter((r) => r.source === 'backfill' && r.startedAtMs >= reconnectAtMs)
+    .flatMap((r) => r.addresses),
 );
 const backfillReadMissing = trackedAcrossDrop.filter(
   (mint) => !readAfterReconnect.has(curveByMint.get(mint) ?? ''),

@@ -8,6 +8,7 @@ import type { SubscribeOutcome } from '../infrastructure/solana/accountSubscript
 import type { LaunchDetected } from '../shared/launchDetected.js';
 import { curveAddressOf } from './curveAddress.js';
 import {
+  type CurveReadSource,
   type CurveSnapshotObserved,
   type CurveTrackerEvent,
   createCurveTracker,
@@ -58,6 +59,7 @@ const setup = (
   const subscribed: string[] = [];
   const unsubscribed: string[] = [];
   const fetchCalls: string[][] = [];
+  const fetchSources: CurveReadSource[] = [];
   let thrown = false;
   let endedThrowsLeft = options.throwOnEndedTimes ?? 0;
   const sweepWaiters = new Set<() => void>();
@@ -92,8 +94,9 @@ const setup = (
       },
       unsubscribe: (address) => unsubscribed.push(address),
     },
-    fetchAccounts: async (addresses) => {
+    fetchAccounts: async (addresses, source) => {
       fetchCalls.push([...addresses]);
+      fetchSources.push(source);
       if (options.failFetch === true) throw new Error('rpc down');
       if (options.hangFetchAfter !== undefined && fetchCalls.length > options.hangFetchAfter) {
         return new Promise<Map<string, FetchedAccount>>(() => {});
@@ -128,6 +131,7 @@ const setup = (
     subscribed,
     unsubscribed,
     fetchCalls,
+    fetchSources,
     advance: (ms: number) => {
       nowMs += ms;
     },
@@ -210,6 +214,7 @@ describe('tracking a launch', () => {
     await flush();
 
     expect(harness.fetchCalls).toEqual([[live.curveAddress]]);
+    expect(harness.fetchSources).toEqual(['initial_read']);
     expect(harness.snapshots().map((s) => s.source)).toEqual(['initial_read']);
     await harness.stop();
   });
@@ -227,6 +232,7 @@ describe('tracking a launch', () => {
     await flush();
 
     expect(harness.fetchCalls).toEqual([[untraded.curveAddress]]);
+    expect(harness.fetchSources).toEqual(['backfill']);
     expect(harness.snapshots().map((s) => [s.slot, s.source])).toEqual([
       [9n, 'notification'],
       [20n, 'backfill'],
@@ -532,6 +538,18 @@ describe('shutdown and failure paths', () => {
 
     expect(harness.fetchCalls).toHaveLength(4);
     expect(harness.tracker.stats().readFailures).toBe(4);
+    await harness.stop();
+  });
+
+  test('a sweep retry waits for the read in flight instead of going out beside it', async () => {
+    const harness = setup({ hangFetchAfter: 0 });
+    await harness.track(launchOf(fixture('standard_untraded').mint));
+    expect(harness.fetchCalls).toHaveLength(1);
+
+    await harness.sweep();
+    await harness.sweep();
+
+    expect(harness.fetchCalls).toHaveLength(1);
     await harness.stop();
   });
 
