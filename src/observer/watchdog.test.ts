@@ -22,6 +22,7 @@ const healthy = (nowMs: number, overrides: Partial<Observation> = {}): Observati
   pumpPortalDownSinceMs: undefined,
   heliusBytes: 0,
   dataErrors: 0,
+  trackingFailures: 0,
   ...overrides,
 });
 
@@ -202,6 +203,35 @@ describe('data errors', () => {
       [],
       ['🚨 4 new decode failures or invariant violations (check the logs)'],
       [],
+    ]);
+  });
+});
+
+describe('tracking failures', () => {
+  test('every subscription refused raises an alarm even though nothing is left to go quiet', () => {
+    const refused = { tracking: 0, lastNotificationAtMs: undefined };
+    const messages = run([
+      healthy(MIN, { ...refused, trackingFailures: 3 }),
+      healthy(2 * MIN, { ...refused, trackingFailures: 40 }),
+      healthy(MIN + DATA_ERROR_REPEAT_MS, { ...refused, trackingFailures: 900 }),
+    ]);
+
+    expect(messages).toEqual([
+      ['🚨 3 new coins could not be tracked on Helius (check the logs)'],
+      [],
+      ['🚨 897 new coins could not be tracked on Helius (check the logs)'],
+    ]);
+  });
+
+  test('are counted apart from data errors, each with its own hourly limit', () => {
+    const messages = run([
+      healthy(MIN, { dataErrors: 1 }),
+      healthy(2 * MIN, { dataErrors: 1, trackingFailures: 2 }),
+    ]);
+
+    expect(messages).toEqual([
+      ['🚨 1 new decode failures or invariant violations (check the logs)'],
+      ['🚨 2 new coins could not be tracked on Helius (check the logs)'],
     ]);
   });
 });

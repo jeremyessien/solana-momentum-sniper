@@ -20,6 +20,7 @@ export type Observation = {
   readonly pumpPortalDownSinceMs: number | undefined;
   readonly heliusBytes: number;
   readonly dataErrors: number;
+  readonly trackingFailures: number;
 };
 
 type AlarmName = 'no_launches' | 'no_notifications' | 'helius_down' | 'pumpportal_down' | 'budget';
@@ -33,9 +34,11 @@ export type WatchdogState = {
   readonly launchWatch: Watch;
   readonly notificationWatch: Watch;
   readonly byteSamples: readonly { readonly atMs: number; readonly bytes: number }[];
-  readonly dataErrorsReported: number;
-  readonly dataErrorsReportedAtMs: number | undefined;
+  readonly dataErrors: Reported;
+  readonly trackingFailures: Reported;
 };
+
+type Reported = { readonly count: number; readonly atMs: number | undefined };
 
 const OFF: AlarmState = { on: false, fineSinceMs: undefined };
 const WATCHING: Watch = { sinceMs: undefined, suppressed: false };
@@ -51,8 +54,8 @@ export const initialWatchdogState: WatchdogState = {
   launchWatch: WATCHING,
   notificationWatch: WATCHING,
   byteSamples: [],
-  dataErrorsReported: 0,
-  dataErrorsReportedAtMs: undefined,
+  dataErrors: { count: 0, atMs: undefined },
+  trackingFailures: { count: 0, atMs: undefined },
 };
 
 export const projectedFreeTierShare = (bytesPerMs: number): number =>
@@ -76,6 +79,22 @@ const nextWatch = (previous: Watch, suppressed: boolean, nowMs: number): Watch =
   if (suppressed) return { sinceMs: undefined, suppressed: true };
   if (previous.suppressed) return { sinceMs: nowMs, suppressed: false };
   return previous;
+};
+
+// A count that only goes up is reported when it grows, at most once an hour, with how much it grew
+// since the last report.
+const reportGrowth = (
+  previous: Reported,
+  count: number,
+  nowMs: number,
+  describe: (added: number) => string,
+  messages: string[],
+): Reported => {
+  const added = count - previous.count;
+  const canReport = previous.atMs === undefined || nowMs - previous.atMs >= DATA_ERROR_REPEAT_MS;
+  if (added <= 0 || !canReport) return previous;
+  messages.push(`🚨 ${describe(added)}`);
+  return { count, atMs: nowMs };
 };
 
 const statusOf = (bad: boolean, fine: boolean): Status => (bad ? 'bad' : fine ? 'fine' : 'unsure');
@@ -187,16 +206,21 @@ export const evaluateWatchdog = (
     }
   }
 
-  let { dataErrorsReported, dataErrorsReportedAtMs } = state;
-  const newErrors = o.dataErrors - dataErrorsReported;
-  const canReport =
-    dataErrorsReportedAtMs === undefined ||
-    o.nowMs - dataErrorsReportedAtMs >= DATA_ERROR_REPEAT_MS;
-  if (newErrors > 0 && canReport) {
-    messages.push(`🚨 ${newErrors} new decode failures or invariant violations (check the logs)`);
-    dataErrorsReported = o.dataErrors;
-    dataErrorsReportedAtMs = o.nowMs;
-  }
+  const dataErrors = reportGrowth(
+    state.dataErrors,
+    o.dataErrors,
+    o.nowMs,
+    (added) => `${added} new decode failures or invariant violations (check the logs)`,
+    messages,
+  );
+  // A curve that can't be tracked is ended at once, so it never shows up as a quiet tracked curve.
+  const trackingFailures = reportGrowth(
+    state.trackingFailures,
+    o.trackingFailures,
+    o.nowMs,
+    (added) => `${added} new coins could not be tracked on Helius (check the logs)`,
+    messages,
+  );
 
   return {
     state: {
@@ -204,8 +228,8 @@ export const evaluateWatchdog = (
       launchWatch,
       notificationWatch,
       byteSamples,
-      dataErrorsReported,
-      dataErrorsReportedAtMs,
+      dataErrors,
+      trackingFailures,
     },
     messages,
   };

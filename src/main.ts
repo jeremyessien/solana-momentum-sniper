@@ -102,9 +102,13 @@ const main = async (): Promise<number> => {
   let lock: ProcessLock | undefined;
   if (config.DATABASE_PATH !== ':memory:') {
     mkdirSync(dirname(config.DATABASE_PATH), { recursive: true });
-    const acquired = acquireProcessLock(`${config.DATABASE_PATH}.lock`);
+    const acquired = acquireProcessLock(`${config.DATABASE_PATH}.instance-lock`);
     if (acquired.kind === 'err') {
       logger.error({ reason: acquired.error }, 'another observer is already running');
+      await sendWithin(
+        `🚨 <b>moonscout did not start</b>\n${escapeHtml(acquired.error)}`,
+        TELEGRAM_SEND_TIMEOUT_MS,
+      );
       return 1;
     }
     lock = acquired.value;

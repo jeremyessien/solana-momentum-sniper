@@ -518,6 +518,21 @@ describe('refusing to start', () => {
     expect(h.pumpPortalSockets).toHaveLength(0);
   });
 
+  test('a stop signal while waiting to retry the Global read is a clean stop, not a refusal', async () => {
+    const h = setup({ failGlobalReads: GLOBAL_READ_ATTEMPTS });
+    await settle();
+
+    expect(h.pendingTimers()).toBe(1);
+    expect(await h.stop()).toEqual({ kind: 'stopped', reason: 'signal' });
+    expect(h.pumpPortalSockets).toHaveLength(0);
+  });
+
+  test('a Global read that fails because it was cut short by a stop is a clean stop', async () => {
+    const h = setup({ failGlobalReads: GLOBAL_READ_ATTEMPTS });
+
+    expect(await h.stop()).toEqual({ kind: 'stopped', reason: 'signal' });
+  });
+
   test('a Global read that fails and then works starts normally', async () => {
     const h = setup({ failGlobalReads: GLOBAL_READ_ATTEMPTS - 1 });
     for (let i = 1; i < GLOBAL_READ_ATTEMPTS; i += 1) {

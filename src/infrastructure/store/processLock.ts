@@ -1,46 +1,37 @@
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import Database from 'better-sqlite3';
 import { err, ok, type Result } from '../../shared/result.js';
 
 export type ProcessLock = { readonly release: () => void };
 
-const isRunning = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
-  }
+const ATTEMPTS = 8;
+
+const pause = (ms: number): void => {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 };
 
-const ownerOf = (path: string): number | undefined => {
-  try {
-    const pid = Number(readFileSync(path, 'utf-8').trim());
-    return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
-  } catch {
-    return undefined;
-  }
-};
-
+// The operating system holds this lock for us and drops it when the process dies, however it
+// dies, so there is no stale lock to detect and no pid to trust. The file stays on disk:
+// deleting it while held would let a second process lock a new file at the same path.
+// Contenders that open together can each hold the shared lock SQLite takes on the way to an
+// exclusive one, and refuse each other; closing and trying again after a random pause clears that.
 export const acquireProcessLock = (path: string): Result<ProcessLock, string> => {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 1; attempt <= ATTEMPTS; attempt += 1) {
+    let db: Database.Database;
     try {
-      writeFileSync(path, String(process.pid), { flag: 'wx' });
-      return ok({
-        release: () => {
-          if (ownerOf(path) === process.pid) rmSync(path, { force: true });
-        },
-      });
+      db = new Database(path, { timeout: 0 });
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
-        return err(`could not create ${path}: ${(error as Error).message}`);
+      return err(`could not open ${path}: ${(error as Error).message}`);
+    }
+    try {
+      db.exec('BEGIN EXCLUSIVE');
+      return ok({ release: () => db.close() });
+    } catch (error) {
+      db.close();
+      if ((error as { code?: string }).code !== 'SQLITE_BUSY') {
+        return err(`could not lock ${path}: ${(error as Error).message}`);
       }
     }
-    const owner = ownerOf(path);
-    // After a reboot the same pid can come back, and that lock is ours from a previous boot.
-    if (owner !== undefined && owner !== process.pid && isRunning(owner)) {
-      return err(`another process (pid ${owner}) holds ${path}`);
-    }
-    rmSync(path, { force: true });
+    if (attempt < ATTEMPTS) pause(20 + Math.floor(Math.random() * 80));
   }
-  return err(`could not take over the stale lock at ${path}`);
+  return err(`another process holds ${path}`);
 };

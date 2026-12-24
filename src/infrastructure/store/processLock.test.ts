@@ -1,96 +1,103 @@
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { type ChildProcess, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
-import { acquireProcessLock } from './processLock.js';
+import { acquireProcessLock, type ProcessLock } from './processLock.js';
+
+const require = createRequire(import.meta.url);
+const SQLITE = require.resolve('better-sqlite3');
 
 const dirs: string[] = [];
+const children: ChildProcess[] = [];
+const held: ProcessLock[] = [];
+
 const lockPath = (): string => {
   const dir = mkdtempSync(join(tmpdir(), 'moonscout-lock-'));
   dirs.push(dir);
   return join(dir, 'moonscout.db.lock');
 };
+
+const take = (path: string) => {
+  const result = acquireProcessLock(path);
+  if (result.kind === 'ok') held.push(result.value);
+  return result;
+};
+
 afterEach(() => {
+  for (const lock of held.splice(0)) lock.release();
+  for (const child of children.splice(0)) child.kill('SIGKILL');
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-const deadPid = (): number => {
-  const child = spawnSync(process.execPath, ['-e', '0']);
-  if (child.pid === undefined) throw new Error('could not spawn');
-  return child.pid;
+const holdInAnotherProcess = async (path: string): Promise<ChildProcess> => {
+  const script = `const D = require(${JSON.stringify(SQLITE)}); const db = new D(process.argv[1]);
+    db.exec('BEGIN EXCLUSIVE'); process.stdout.write('held'); setInterval(() => {}, 1000);`;
+  const child = spawn(process.execPath, ['-e', script, path], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  children.push(child);
+  const [chunk] = (await once(child.stdout as NodeJS.ReadableStream, 'data')) as [Buffer];
+  expect(chunk.toString()).toBe('held');
+  return child;
+};
+
+const exit = async (child: ChildProcess, signal: NodeJS.Signals): Promise<void> => {
+  const exited = once(child, 'exit');
+  child.kill(signal);
+  await exited;
 };
 
 describe('acquireProcessLock', () => {
-  test('the first taker gets the lock and its pid is written', () => {
-    const path = lockPath();
-
-    expect(acquireProcessLock(path).kind).toBe('ok');
-    expect(readFileSync(path, 'utf-8')).toBe(String(process.pid));
+  test('the first taker gets the lock', () => {
+    expect(take(lockPath()).kind).toBe('ok');
   });
 
-  test('a second taker is refused while the holder is running', () => {
+  test('a second taker in the same process is refused', () => {
     const path = lockPath();
-    writeFileSync(path, String(process.ppid));
+    take(path);
 
-    expect(acquireProcessLock(path)).toEqual({
+    expect(take(path)).toEqual({ kind: 'err', error: `another process holds ${path}` });
+  });
+
+  test('a taker is refused while another process holds the lock', async () => {
+    const path = lockPath();
+    await holdInAnotherProcess(path);
+
+    expect(take(path)).toEqual({ kind: 'err', error: `another process holds ${path}` });
+  });
+
+  test('a holder killed without any chance to clean up leaves nothing to take over', async () => {
+    const path = lockPath();
+    await exit(await holdInAnotherProcess(path), 'SIGKILL');
+
+    expect(take(path).kind).toBe('ok');
+  });
+
+  test('release lets the next start take the lock', () => {
+    const path = lockPath();
+    const first = acquireProcessLock(path);
+    if (first.kind === 'ok') first.value.release();
+
+    expect(take(path).kind).toBe('ok');
+  });
+
+  test('a file at the path that is not a lock is reported, not thrown or deleted', () => {
+    const path = lockPath();
+    writeFileSync(path, '12345');
+
+    expect(take(path)).toEqual({
       kind: 'err',
-      error: `another process (pid ${process.ppid}) holds ${path}`,
+      error: expect.stringContaining(`could not lock ${path}`),
     });
   });
 
-  test('a lock naming our own pid, left from before a reboot, is taken over', () => {
-    const path = lockPath();
-    writeFileSync(path, String(process.pid));
-
-    expect(acquireProcessLock(path).kind).toBe('ok');
-    expect(readFileSync(path, 'utf-8')).toBe(String(process.pid));
-  });
-
-  test("a lock held by another user's running process is refused", () => {
-    const path = lockPath();
-    writeFileSync(path, '1');
-
-    expect(acquireProcessLock(path).kind).toBe('err');
-  });
-
-  test('a lock left by a process that has exited is taken over', () => {
-    const path = lockPath();
-    writeFileSync(path, String(deadPid()));
-
-    expect(acquireProcessLock(path).kind).toBe('ok');
-    expect(readFileSync(path, 'utf-8')).toBe(String(process.pid));
-  });
-
-  test('a lock file with garbage in it is taken over', () => {
-    const path = lockPath();
-    writeFileSync(path, 'not a pid');
-
-    expect(acquireProcessLock(path).kind).toBe('ok');
-  });
-
-  test('release removes the lock so the next start can take it', () => {
-    const path = lockPath();
-    const lock = acquireProcessLock(path);
-    if (lock.kind === 'ok') lock.value.release();
-
-    expect(existsSync(path)).toBe(false);
-    expect(acquireProcessLock(path).kind).toBe('ok');
-  });
-
-  test('release leaves a lock that another process has taken since', () => {
-    const path = lockPath();
-    const lock = acquireProcessLock(path);
-    writeFileSync(path, '1');
-    if (lock.kind === 'ok') lock.value.release();
-
-    expect(readFileSync(path, 'utf-8')).toBe('1');
-  });
-
   test('a folder that cannot be written is reported, not thrown', () => {
-    expect(acquireProcessLock('/nonexistent-dir/x.lock')).toEqual({
+    expect(take('/nonexistent-dir/x.lock')).toEqual({
       kind: 'err',
-      error: expect.stringContaining('could not create /nonexistent-dir/x.lock'),
+      error: expect.stringContaining('could not open /nonexistent-dir/x.lock'),
     });
   });
 });

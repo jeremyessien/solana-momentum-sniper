@@ -55,47 +55,59 @@ export type ObserverOutcome =
 const describeError = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
+type GlobalReadFailure =
+  | { readonly kind: 'stopped' }
+  | { readonly kind: 'refused'; readonly reason: string };
+
+const refused = (reason: string): Result<never, GlobalReadFailure> =>
+  err({ kind: 'refused', reason });
+
 const readLaunchConstants = async (
   deps: ObserverDeps,
-): Promise<Result<LaunchConstants, string>> => {
+): Promise<Result<LaunchConstants, GlobalReadFailure>> => {
   let lastError = 'no attempt made';
   for (let attempt = 1; attempt <= GLOBAL_READ_ATTEMPTS; attempt += 1) {
     try {
       const account = (await deps.fetchAccounts([PUMP_GLOBAL_ADDRESS])).get(PUMP_GLOBAL_ADDRESS);
       if (account === undefined || account.dataBase64 === null) {
-        return err('Pump.fun Global account not found');
+        return refused('Pump.fun Global account not found');
       }
       const decoded = decodePumpGlobal(new Uint8Array(Buffer.from(account.dataBase64, 'base64')));
       if (decoded.kind === 'err')
-        return err(`Global account did not decode: ${decoded.error.kind}`);
+        return refused(`Global account did not decode: ${decoded.error.kind}`);
       const checked = checkLaunchConstants(decoded.value);
       if (checked.kind === 'err') {
         const fields = checked.error.fields.map(
           (f) => `${f.field} is ${f.actual}, expected ${f.expected}`,
         );
-        return err(`launch constants changed: ${fields.join('; ')}`);
+        return refused(`launch constants changed: ${fields.join('; ')}`);
       }
       return ok(checked.value);
     } catch (error) {
+      if (deps.signal.aborted) return err({ kind: 'stopped' });
       lastError = describeError(error);
       deps.logger.warn({ attempt, err: lastError }, 'reading the Global account failed');
       if (attempt < GLOBAL_READ_ATTEMPTS) {
         try {
           await deps.clock.sleep(GLOBAL_RETRY_DELAY_MS, { signal: deps.signal });
         } catch {
-          return err('stopped while reading the Global account');
+          return err({ kind: 'stopped' });
         }
       }
     }
   }
-  return err(`could not read the Global account: ${lastError}`);
+  return refused(`could not read the Global account: ${lastError}`);
 };
 
 export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> => {
   const { clock, logger, db } = deps;
 
   const constants = await readLaunchConstants(deps);
-  if (constants.kind === 'err') return { kind: 'refused_to_start', reason: constants.error };
+  if (constants.kind === 'err') {
+    return constants.error.kind === 'stopped'
+      ? { kind: 'stopped', reason: 'signal' }
+      : { kind: 'refused_to_start', reason: constants.error.reason };
+  }
   if (deps.signal.aborted) return { kind: 'stopped', reason: 'signal' };
 
   const store = createCurveStore({ db, clock, logger });
@@ -108,6 +120,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
 
   const flaggedMints = new Set<string>();
   let invariantViolations = 0;
+  let trackCallFailures = 0;
   const checkSnapshot = (event: Extract<CurveTrackerEvent, { type: 'snapshot' }>): void => {
     const { snapshot } = event;
     const reserve = checkReserveInvariant(snapshot.state, constants.value);
@@ -169,6 +182,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
       lastLaunchAtMs = clock.monotonicMs();
       store.recordLaunch(routed.launch);
       tracker.track(routed.launch).catch((error: unknown) => {
+        trackCallFailures += 1;
         logger.error({ mint: routed.launch.mint, err: describeError(error) }, 'tracking failed');
       });
     },
@@ -225,6 +239,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         pumpPortalDownSinceMs,
         heliusBytes: subscriptions.bytesReceived(),
         dataErrors: tracker.stats().decodeFailures + invariantViolations,
+        trackingFailures: tracker.stats().subscribeFailures + trackCallFailures,
       });
       watchdog = result.state;
       for (const message of result.messages) {
