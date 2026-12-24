@@ -98,6 +98,7 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
   let readFailures = 0;
   let consumerFailures = 0;
   let stopped = false;
+  let started = false;
 
   const send = (event: CurveTrackerEvent): void => {
     try {
@@ -275,6 +276,8 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
   };
 
   const start = async (signal: AbortSignal): Promise<void> => {
+    if (started) throw new Error('curve tracker already started');
+    started = true;
     while (!signal.aborted) {
       try {
         await clock.sleep(SWEEP_INTERVAL_MS, { signal });
