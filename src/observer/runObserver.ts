@@ -103,7 +103,10 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
   if (deps.signal.aborted) return { kind: 'stopped', reason: 'signal' };
 
   const store = createCurveStore({ db, clock, logger });
-  store.startSession();
+  const crashed = store.startSession();
+  if (crashed.sessions > 0) {
+    logger.warn(crashed, 'closed sessions left open by a crash');
+  }
   const startedAtMs = clock.monotonicMs();
   let lastCreatedLaunchAtMs: number | undefined;
   let lastNotificationAtMs: number | undefined;
