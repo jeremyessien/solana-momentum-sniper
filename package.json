@@ -23,6 +23,7 @@
     "verify:curve-decoder-live": "tsx --env-file=.env scripts/verify-curve-decoder-live.ts",
     "capture:pump-global-fixture": "tsx --env-file=.env scripts/capture-pump-global-fixture.ts",
     "verify:chain-detection-live": "tsx --env-file=.env scripts/verify-chain-detection-live.ts",
+    "paper-sim": "tsx scripts/paper-sim.ts",
     "capture:curve-trade-fixtures": "tsx --env-file=.env scripts/capture-curve-trade-fixtures.ts"
   },
   "devDependencies": {
