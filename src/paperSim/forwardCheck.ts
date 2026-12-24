@@ -7,7 +7,7 @@ import type { RuleFamily } from './rules.js';
 
 export const MIN_JUDGED_TRADES = 100;
 export const FORWARD_MIN_DAYS = 3;
-const DAY_MS = 86_400_000;
+export const DAY_MS = 86_400_000;
 
 export type CostCheck = { readonly clears: boolean; readonly failures: readonly string[] };
 

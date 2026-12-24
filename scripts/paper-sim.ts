@@ -22,6 +22,7 @@ import {
 import { type CurveFees, PUMP_CURVE_FEES } from '../src/paperSim/curveQuote.js';
 import {
   checkClearsCosts,
+  DAY_MS,
   type FrozenJudgement,
   type FrozenSetting,
   findForwardPeriod,
@@ -272,7 +273,7 @@ if (frozen !== undefined) {
     const counts = candidates.map((s, i) => `${s.label}: ${period.tradesSoFar[i]}`);
     console.log(
       `\nForward check not ready: it needs at least ${period.days} days after the cutoff, ` +
-        `until ${when(f.cutoffMs + period.days * 86_400_000)} plus each coin's window` +
+        `until ${when(f.cutoffMs + period.days * DAY_MS)} plus each coin's window` +
         (candidates.length === 0
           ? '.'
           : `, and ${MIN_JUDGED_TRADES} trades at ${headlineMs} ms for each candidate (so far ${counts.join(', ')}).`),
