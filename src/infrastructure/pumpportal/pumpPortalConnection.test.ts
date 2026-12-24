@@ -26,6 +26,7 @@ type Harness = {
   frames: string[];
   sleepCalls: number[];
   logLines: string[];
+  feed: string[];
   advance: (ms: number) => void;
   tickWatchdog: () => Promise<void>;
   pendingWatchdogs: () => number;
@@ -42,11 +43,13 @@ const setup = (
   const frames: string[] = [];
   const sleepCalls: number[] = [];
   const logLines: string[] = [];
+  const feed: string[] = [];
+  const at = (date: Date): number => date.getTime() - Date.UTC(2026, 11, 21);
   let nowMs = 0;
   const watchdogWaiters = new Set<{ resolve: () => void }>();
 
   const clock: Clock = {
-    now: () => new Date('2026-12-21T00:00:00Z'),
+    now: () => new Date(Date.UTC(2026, 11, 21) + nowMs),
     monotonicMs: () => nowMs,
     sleep: (ms, sleepOptions) => {
       if (ms === WATCHDOG_INTERVAL_MS) {
@@ -112,6 +115,8 @@ const setup = (
     ),
     subscribeMessages: [SUBSCRIBE_NEW_TOKEN, SUBSCRIBE_MIGRATION],
     onFrame: options.onFrame ?? ((raw) => frames.push(raw)),
+    onDropped: (date) => feed.push(`dropped ${at(date)}`),
+    onRestored: (date) => feed.push(`restored ${at(date)}`),
     connect,
   });
 
@@ -121,6 +126,7 @@ const setup = (
     frames,
     sleepCalls,
     logLines,
+    feed,
     advance: (ms) => {
       nowMs += ms;
     },
@@ -172,6 +178,48 @@ describe('createPumpPortalConnection', () => {
     harness.sockets[1]?.emit({ type: 'open' });
 
     expect(harness.sockets[1]?.sent).toEqual([SUBSCRIBE_NEW_TOKEN, SUBSCRIBE_MIGRATION]);
+    await stop();
+  });
+
+  test('reports one gap per outage, from the first drop to the next open', async () => {
+    const harness = setup();
+    const { stop } = run(harness);
+    harness.sockets[0]?.emit({ type: 'open' });
+    harness.advance(5_000);
+    harness.sockets[0]?.emit({ type: 'close' });
+    await flush();
+    harness.advance(1_000);
+    harness.sockets[1]?.emit({ type: 'error', error: new Error('refused') });
+    await flush();
+    harness.advance(2_000);
+    harness.sockets[2]?.emit({ type: 'open' });
+
+    expect(harness.feed).toEqual(['dropped 5000', 'restored 8000']);
+    await stop();
+  });
+
+  test('two separate outages are two gaps', async () => {
+    const harness = setup();
+    const { stop } = run(harness);
+    harness.sockets[0]?.emit({ type: 'open' });
+    harness.sockets[0]?.emit({ type: 'close' });
+    await flush();
+    harness.sockets[1]?.emit({ type: 'open' });
+    harness.advance(60_000);
+    harness.sockets[1]?.emit({ type: 'close' });
+    await flush();
+    harness.sockets[2]?.emit({ type: 'open' });
+
+    expect(harness.feed).toEqual(['dropped 0', 'restored 0', 'dropped 60000', 'restored 60000']);
+    await stop();
+  });
+
+  test('the first connection is not reported as a gap', async () => {
+    const harness = setup();
+    const { stop } = run(harness);
+    harness.sockets[0]?.emit({ type: 'open' });
+
+    expect(harness.feed).toEqual([]);
     await stop();
   });
 

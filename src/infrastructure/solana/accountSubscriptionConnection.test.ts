@@ -29,12 +29,14 @@ const setup = (options: { maxSubscriptions?: number; failSend?: boolean } = {}) 
   const events: AccountSubscriptionEvent[] = [];
   const sleepCalls: number[] = [];
   const logLines: string[] = [];
+  const feed: string[] = [];
+  const at = (date: Date): number => date.getTime() - Date.UTC(2026, 11, 23);
   let nowMs = 0;
   const watchdogWaiters = new Set<{ resolve: () => void }>();
   let sendFailuresLeft = 0;
 
   const clock: Clock = {
-    now: () => new Date('2026-12-23T00:00:00Z'),
+    now: () => new Date(Date.UTC(2026, 11, 23) + nowMs),
     monotonicMs: () => nowMs,
     sleep: (ms, sleepOptions) => {
       if (ms === WATCHDOG_INTERVAL_MS) {
@@ -96,6 +98,8 @@ const setup = (options: { maxSubscriptions?: number; failSend?: boolean } = {}) 
     url: 'wss://example.invalid/',
     maxSubscriptions: options.maxSubscriptions ?? 900,
     onEvent: (event) => events.push(event),
+    onDropped: (date) => feed.push(`dropped ${at(date)}`),
+    onRestored: (date) => feed.push(`restored ${at(date)}`),
     connect,
   });
 
@@ -139,6 +143,7 @@ const setup = (options: { maxSubscriptions?: number; failSend?: boolean } = {}) 
     events,
     sleepCalls,
     logLines,
+    feed,
     stop,
     socket,
     subscribeRequestFor,
@@ -500,6 +505,45 @@ describe('reconnecting', () => {
       .map((line) => JSON.parse(line) as { msg?: string; gapMs?: number; resubscribing?: number })
       .filter((entry) => entry.msg === 'rpc subscription connection restored');
     expect(restored).toEqual([expect.objectContaining({ gapMs: 2_500, resubscribing: 2 })]);
+    expect(harness.feed).toEqual(['dropped 10000', 'restored 12500']);
+    await harness.stop();
+  });
+
+  test('an outage with several failed attempts is one gap from the first drop', async () => {
+    const harness = setup();
+    await openWith(harness, CURVE_A);
+    harness.advance(1_000);
+    harness.socket(0).emit({ type: 'close' });
+    await flush();
+    await flush();
+    harness.advance(1_000);
+    harness.socket(1).emit({ type: 'close' });
+    await flush();
+    await flush();
+    harness.advance(1_000);
+    harness.socket(2).emit({ type: 'open' });
+    await flush();
+
+    expect(harness.feed).toEqual(['dropped 1000', 'restored 3000']);
+    await harness.stop();
+  });
+
+  test('a reconnect that stays up is not reported again on the next open', async () => {
+    const harness = setup();
+    await openWith(harness, CURVE_A);
+    harness.socket(0).emit({ type: 'close' });
+    await flush();
+    await flush();
+    harness.socket(1).emit({ type: 'open' });
+    await flush();
+    harness.advance(60_000);
+    harness.socket(1).emit({ type: 'close' });
+    await flush();
+    await flush();
+    harness.socket(2).emit({ type: 'open' });
+    await flush();
+
+    expect(harness.feed).toEqual(['dropped 0', 'restored 0', 'dropped 60000', 'restored 60000']);
     await harness.stop();
   });
 
@@ -508,6 +552,7 @@ describe('reconnecting', () => {
     await openWith(harness, CURVE_A);
 
     expect(harness.logLines.some((line) => line.includes('connection restored'))).toBe(false);
+    expect(harness.feed).toEqual([]);
     await harness.stop();
   });
 
