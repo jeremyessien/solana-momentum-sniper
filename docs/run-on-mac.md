@@ -32,7 +32,7 @@ Secrets stay in the repo's `.env`, which the bot reads at start. Install sets th
 - Log: `tail -f ~/moonscout-data/observer.log`
 - Remove it: `deploy/macos/launch-agent.sh uninstall`. The data folder is left alone.
 
-PumpPortal takes one connection at a time. Stop the observer before running any `verify:*-live` script, and start it again afterwards.
+The `verify:*-live` scripts open their own Helius connections and can run while the observer does. Their traffic counts against the same monthly credits.
 
 ## What a crash leaves behind
 
