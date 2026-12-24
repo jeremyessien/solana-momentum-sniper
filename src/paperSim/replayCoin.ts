@@ -12,6 +12,7 @@ export type MarketView = {
 
 export type HeldPosition = {
   readonly enteredAtMs: number;
+  // At the state the buy filled on, which the bot knows once the buy has landed.
   readonly entryProgressBps: number;
   readonly cost: bigint;
   // What selling everything into the latest seen state would pay, after all costs.
@@ -149,10 +150,25 @@ export const replayCoin = (
 
   const enteredAtMs = at(entryIndex).observedAtMs;
   const filledAtMs = enteredAtMs + settings.latencyMs;
-  const fill = at(latestAt(filledAtMs));
+  const fillIndex = latestAt(filledAtMs);
+  const fill = at(fillIndex);
   if (fill.complete) return { kind: 'unfilled', reason: 'curve_complete' };
   const buy = quoteBuy(fill.reserves, settings.sizeLamports, settings.fees);
-  if (buy.kind === 'err') return { kind: 'unfilled', reason: 'quote_failed' };
+
+  const traded = (cost: bigint, outcome: TradeOutcome): CoinReplay => ({
+    kind: 'traded',
+    trade: { launchId: coin.launchId, detectedAtMs: coin.detectedAtMs, enteredAtMs, cost, outcome },
+  });
+
+  if (buy.kind === 'err') {
+    // A buy for more than the curve has left takes the rest and completes it, leaving us holding
+    // through graduation. Charged the whole budget, which is the most it could cost.
+    if (buy.error.kind !== 'exceeds_curve') return { kind: 'unfilled', reason: 'quote_failed' };
+    return traded(settings.sizeLamports + settings.txFeeLamports, {
+      kind: 'graduated',
+      lastCurveProceeds: undefined,
+    });
+  }
   const { tokens } = buy.value;
   const cost = buy.value.traderQuote + settings.txFeeLamports;
 
@@ -164,31 +180,30 @@ export const replayCoin = (
     return sell.value.traderQuote - settings.txFeeLamports;
   };
 
-  const traded = (outcome: TradeOutcome): CoinReplay => ({
-    kind: 'traded',
-    trade: { launchId: coin.launchId, detectedAtMs: coin.detectedAtMs, enteredAtMs, cost, outcome },
-  });
+  // From the fill on, the curve is over once it completes, or once others have bought so much that
+  // with our tokens out it would have sold out.
+  const curveOverAt = (index: number): boolean =>
+    at(index).complete || withOurTokensOut(at(index).reserves, tokens) === undefined;
 
-  const graduated = (lastLiveIndex: number): CoinReplay =>
-    traded({ kind: 'graduated', lastCurveProceeds: saleValueAt(lastLiveIndex) });
+  const endOfCurve = (overIndex: number, toMs: number): CoinReplay => {
+    if (overlapsHole(settings.holes, enteredAtMs, toMs)) return traded(cost, { kind: 'gap' });
+    const lastCurveProceeds = overIndex > fillIndex ? saleValueAt(overIndex - 1) : undefined;
+    return traded(cost, { kind: 'graduated', lastCurveProceeds });
+  };
+
+  if (curveOverAt(fillIndex)) return endOfCurve(fillIndex, filledAtMs);
+  const entryProgressBps = progressAt(fillIndex);
 
   const deadlineMs = enteredAtMs + rule.maxHoldMs;
   let exitAtMs = deadlineMs;
   let exit: 'rule' | 'max_hold' = 'max_hold';
-  for (let i = entryIndex + 1; i < snapshots.length; i++) {
+  for (let i = fillIndex + 1; i < snapshots.length; i++) {
     const snapshot = at(i);
     if (snapshot.observedAtMs >= deadlineMs) break;
-    if (snapshot.complete) {
-      if (overlapsHole(settings.holes, enteredAtMs, snapshot.observedAtMs)) {
-        return traded({ kind: 'gap' });
-      }
-      return graduated(i - 1);
-    }
-    // The sell can only go out once the buy has landed.
-    if (snapshot.observedAtMs <= filledAtMs) continue;
+    if (curveOverAt(i)) return endOfCurve(i, snapshot.observedAtMs);
     const position: HeldPosition = {
       enteredAtMs,
-      entryProgressBps: progressAt(entryIndex),
+      entryProgressBps,
       cost,
       saleValue: saleValueAt(i),
     };
@@ -200,11 +215,13 @@ export const replayCoin = (
   }
 
   const exitFilledAtMs = exitAtMs + settings.latencyMs;
-  if (overlapsHole(settings.holes, enteredAtMs, exitFilledAtMs)) return traded({ kind: 'gap' });
   const exitIndex = latestAt(exitFilledAtMs);
-  const exitState = at(exitIndex);
-  if (exitState.complete) return graduated(exitIndex - 1);
+  for (let i = fillIndex + 1; i <= exitIndex; i++) {
+    if (curveOverAt(i)) return endOfCurve(i, exitFilledAtMs);
+  }
+  if (overlapsHole(settings.holes, enteredAtMs, exitFilledAtMs))
+    return traded(cost, { kind: 'gap' });
   const proceeds = saleValueAt(exitIndex);
-  if (proceeds === undefined) return graduated(exitIndex);
-  return traded({ kind: 'closed', exit, proceeds });
+  if (proceeds === undefined) return endOfCurve(exitIndex, exitFilledAtMs);
+  return traded(cost, { kind: 'closed', exit, proceeds });
 };

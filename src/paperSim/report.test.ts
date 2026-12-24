@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import type { SimulatedTrade, TradeOutcome } from './replayCoin.js';
-import { formatSol, pickBest, splitTimeMs, summarizeTrades } from './report.js';
+import { formatSol, formatSummary, pickBest, splitTimeMs, summarizeTrades } from './report.js';
 
 const trade = (cost: bigint, outcome: TradeOutcome): SimulatedTrade => ({
   launchId: 1,
@@ -28,6 +28,8 @@ describe('summarizeTrades', () => {
       medianPnl: -100n,
       p10Pnl: -100n,
       p90Pnl: -10n,
+      worstTenthMeanPnl: -100n,
+      bestFiveTotalPnl: 30n - 10n - 100n - 100n,
       wins: 1,
       graduated: 1,
       gaps: 1,
@@ -42,6 +44,23 @@ describe('summarizeTrades', () => {
       meanPnl: 0n,
       medianPnl: 0n,
     });
+  });
+});
+
+describe('formatSummary', () => {
+  test('flags a positive total that only its five best trades make', () => {
+    const lucky = [closed(1_000n), ...Array.from({ length: 10 }, () => closed(-50n))];
+    expect(formatSummary(summarizeTrades(lucky))).toContain(
+      'POSITIVE ONLY THROUGH ITS 5 BEST TRADES',
+    );
+    const broad = Array.from({ length: 10 }, () => closed(20n));
+    expect(formatSummary(summarizeTrades(broad))).not.toContain('5 BEST');
+  });
+
+  test('averages the worst tenth, at least one trade', () => {
+    const trades = Array.from({ length: 20 }, (_, i) => closed(BigInt(i) * 10n - 100n));
+    expect(summarizeTrades(trades).worstTenthMeanPnl).toBe(-95n);
+    expect(summarizeTrades([closed(-7n)]).worstTenthMeanPnl).toBe(-7n);
   });
 });
 

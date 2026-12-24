@@ -254,6 +254,86 @@ describe('replayCoin', () => {
     expect(optimisticPnl(trade)).toBeGreaterThan(0n);
   });
 
+  test('a curve that would have sold out with our buy in it graduates, even if others sell back', () => {
+    const early = othersBuy(START, SOL);
+    const buy = quoteBuy(early, SOL / 10n, PUMP_CURVE_FEES);
+    if (buy.kind === 'err') throw new Error();
+    // Others take all but half our holding, then the price falls back.
+    const left = buy.value.tokens / 2n;
+    const vToken = START.virtualTokenReserves - (START.realTokenReserves - left);
+    const vQuote = (START.virtualTokenReserves * START.virtualQuoteReserves) / vToken + 1n;
+    const nearlyGone: CurveReserves = {
+      virtualTokenReserves: vToken,
+      virtualQuoteReserves: vQuote,
+      realTokenReserves: left,
+      realQuoteReserves: vQuote - START.virtualQuoteReserves,
+    };
+    const history = coin([snap(0, early), snap(5_000, nearlyGone), snap(20_000, early)]);
+    const trade = tradeOf(replayCoin(history, blind(30_000), settings()));
+    expect(trade.outcome.kind).toBe('graduated');
+    expect(headlinePnl(trade)).toBe(-trade.cost);
+    // Only states before the sell-out are a curve price we could have sold at.
+    expect(optimisticPnl(trade)).toBeLessThan(0n);
+  });
+
+  test('a sell-out between the sell decision and its fill also graduates', () => {
+    const early = othersBuy(START, SOL);
+    const buy = quoteBuy(early, SOL / 10n, PUMP_CURVE_FEES);
+    if (buy.kind === 'err') throw new Error();
+    const left = buy.value.tokens / 2n;
+    const vToken = START.virtualTokenReserves - (START.realTokenReserves - left);
+    const vQuote = (START.virtualTokenReserves * START.virtualQuoteReserves) / vToken + 1n;
+    const nearlyGone: CurveReserves = {
+      virtualTokenReserves: vToken,
+      virtualQuoteReserves: vQuote,
+      realTokenReserves: left,
+      realQuoteReserves: vQuote - START.virtualQuoteReserves,
+    };
+    const sellsAt5s: TradingRule = {
+      maxHoldMs: 60_000,
+      shouldEnter: () => true,
+      shouldExit: (market) => market.nowMs >= T0 + 5_000,
+    };
+    const history = coin([
+      snap(0, early),
+      snap(5_000, early),
+      snap(5_300, nearlyGone),
+      snap(5_600, early),
+    ]);
+    expect(tradeOf(replayCoin(history, sellsAt5s, settings())).outcome.kind).toBe('graduated');
+  });
+
+  test('a buy for more than the curve has left is held through graduation at full cost', () => {
+    const sliver = othersBuy(START, 84_990_000_000n);
+    const done: CurveReserves = { ...sliver, realTokenReserves: 0n };
+    const late: TradingRule = {
+      maxHoldMs: 60_000,
+      shouldEnter: (market) => market.progressBps > 9_990,
+      shouldExit: () => false,
+    };
+    const history = coin([snap(0, START), snap(1_000, sliver), snap(10_000, done, true)]);
+    const trade = tradeOf(replayCoin(history, late, settings()));
+    expect(trade.cost).toBe(SOL / 10n + 150_000n);
+    expect(trade.outcome).toEqual({ kind: 'graduated', lastCurveProceeds: undefined });
+  });
+
+  test('take-profit counts from the state the buy filled on', () => {
+    const atFill = othersBuy(START, 2n * SOL);
+    const later = othersBuy(atFill, SOL / 2n);
+    const history = coin([snap(0, START), snap(500, atFill), snap(5_000, later)]);
+    const entries: number[] = [];
+    const rule: TradingRule = {
+      maxHoldMs: 60_000,
+      shouldEnter: () => true,
+      shouldExit: (_market, position) => {
+        entries.push(position.entryProgressBps);
+        return false;
+      },
+    };
+    replayCoin(history, rule, settings());
+    expect(entries).toEqual([progressBpsOf(atFill)]);
+  });
+
   test('a hole while holding makes a gap trade', () => {
     const history = coin([snap(0, START), snap(20_000, othersBuy(START, SOL))]);
     const hole = { fromMs: T0 + 10_000, toMs: T0 + 12_000 };

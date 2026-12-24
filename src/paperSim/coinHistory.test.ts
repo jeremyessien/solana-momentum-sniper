@@ -93,6 +93,20 @@ describe('createCoinReader', () => {
 });
 
 describe('readDataHoles', () => {
+  test('ends a gap never restored in a crashed session at the end of the data of that session', () => {
+    session(2, T0 + 3_600_000, null);
+    const id = launch('created', T0);
+    snapshot(id, 1, T0 + 5_000, 793_000_000_000_000n);
+    db.prepare(
+      `INSERT INTO feed_gaps (session_id, feed, dropped_at_ms) VALUES (1, 'helius', ?), (2, 'helius', ?)`,
+    ).run(T0 + 1_000, T0 + 4_000_000);
+    expect(readDataHoles(db)).toEqual([
+      { fromMs: T0 + 1_000, toMs: T0 + 5_000 },
+      { fromMs: T0 + 5_000, toMs: T0 + 3_600_000 },
+      { fromMs: T0 + 4_000_000, toMs: Number.MAX_SAFE_INTEGER },
+    ]);
+  });
+
   test('covers time between sessions, a crashed session after its last snapshot, and Helius gaps', () => {
     db.prepare('UPDATE sessions SET ended_at_ms = ? WHERE id = 1').run(T0);
     session(2, T0 + 10_000, null);

@@ -82,10 +82,11 @@ export const listTradableCoins = (db: Database.Database): TradableCoins => {
 export const readDataHoles = (db: Database.Database): readonly TimeInterval[] => {
   const sessions = (
     db
-      .prepare('SELECT started_at_ms, ended_at_ms FROM sessions ORDER BY started_at_ms, id')
+      .prepare('SELECT id, started_at_ms, ended_at_ms FROM sessions ORDER BY started_at_ms, id')
       .safeIntegers(true)
-      .all() as { started_at_ms: bigint; ended_at_ms: bigint | null }[]
+      .all() as { id: bigint; started_at_ms: bigint; ended_at_ms: bigint | null }[]
   ).map((row) => ({
+    id: asNumber(row.id),
     startedAtMs: asNumber(row.started_at_ms),
     endedAtMs: optionalNumber(row.ended_at_ms),
   }));
@@ -95,34 +96,37 @@ export const readDataHoles = (db: Database.Database): readonly TimeInterval[] =>
     )
     .safeIntegers(true);
   const holes: TimeInterval[] = [];
+  // Where each session's data ends; the last session may still be running.
+  const dataEndBySession = new Map<number, number>();
   for (const [i, session] of sessions.entries()) {
     const next = sessions[i + 1];
-    if (next === undefined) break;
+    if (next === undefined) {
+      dataEndBySession.set(session.id, session.endedAtMs ?? Number.MAX_SAFE_INTEGER);
+      break;
+    }
     let endMs = session.endedAtMs;
     if (endMs === undefined) {
       const row = lastObserved.get(session.startedAtMs, next.startedAtMs) as { t: bigint | null };
       endMs = optionalNumber(row.t) ?? session.startedAtMs;
     }
+    dataEndBySession.set(session.id, endMs);
     if (next.startedAtMs > endMs) holes.push({ fromMs: endMs, toMs: next.startedAtMs });
   }
   const gaps = db
     .prepare(
-      `SELECT g.dropped_at_ms, g.restored_at_ms, s.ended_at_ms AS session_end
-       FROM feed_gaps g JOIN sessions s ON s.id = g.session_id
-       WHERE g.feed = 'helius'`,
+      `SELECT session_id, dropped_at_ms, restored_at_ms FROM feed_gaps WHERE feed = 'helius'`,
     )
     .safeIntegers(true)
-    .all() as {
-    dropped_at_ms: bigint;
-    restored_at_ms: bigint | null;
-    session_end: bigint | null;
-  }[];
+    .all() as { session_id: bigint; dropped_at_ms: bigint; restored_at_ms: bigint | null }[];
   for (const gap of gaps) {
+    const fromMs = asNumber(gap.dropped_at_ms);
+    // A gap never restored lasts until its session's data ends; after that, the hole between
+    // sessions takes over.
     const toMs =
       optionalNumber(gap.restored_at_ms) ??
-      optionalNumber(gap.session_end) ??
+      dataEndBySession.get(asNumber(gap.session_id)) ??
       Number.MAX_SAFE_INTEGER;
-    holes.push({ fromMs: asNumber(gap.dropped_at_ms), toMs });
+    holes.push({ fromMs, toMs: Math.max(fromMs, toMs) });
   }
   return holes.sort((a, b) => a.fromMs - b.fromMs);
 };

@@ -46,7 +46,7 @@ const runs: Run[] = RULE_GRID.flatMap((setting) =>
   LATENCIES_MS.map((latencyMs) => ({ setting, latencyMs })),
 );
 const tradesByRun = runs.map((): SimulatedTrade[] => []);
-const unfilledByRun = runs.map(() => 0);
+const unfilledAtByRun = runs.map((): number[] => []);
 const settingsByLatency = new Map<number, ReplaySettings>(
   LATENCIES_MS.map((latencyMs) => [
     latencyMs,
@@ -76,9 +76,17 @@ for (const launchId of coins.launchIds) {
     const settings = settingsByLatency.get(run.latencyMs) as ReplaySettings;
     const replay = replayCoin(history.value, run.setting.rule, settings);
     if (replay.kind === 'traded') tradesByRun[i]?.push(replay.trade);
-    else if (replay.kind === 'unfilled') unfilledByRun[i] = (unfilledByRun[i] ?? 0) + 1;
+    else if (replay.kind === 'unfilled') unfilledAtByRun[i]?.push(history.value.detectedAtMs);
   }
 }
+const firstDetectedMs = detectedAtMs.length === 0 ? 0 : Math.min(...detectedAtMs);
+const lost = db
+  .prepare(
+    `SELECT coalesce(sum(snapshots_dropped), 0) AS dropped, coalesce(sum(snapshots_refused), 0) AS refused
+     FROM sessions WHERE ended_at_ms IS NULL OR ended_at_ms >= ?`,
+  )
+  .safeIntegers(true)
+  .get(firstDetectedMs) as { dropped: bigint; refused: bigint };
 db.close();
 
 const hours = (ms: number) => (ms / 3_600_000).toFixed(1);
@@ -97,7 +105,10 @@ console.log(
     `(${detectedAtMs.filter((t) => t < splitMs).length} coins), judging on the rest ` +
     `(${detectedAtMs.filter((t) => t >= splitMs).length} coins)`,
 );
-console.log(`Data holes: ${holes.length}`);
+console.log(
+  `Data holes: ${holes.length}; snapshots the observer dropped or refused since the first coin: ` +
+    `${lost.dropped} and ${lost.refused} (a running session's counts are only written when it ends)`,
+);
 console.log(
   `Settings tried: ${RULE_GRID.length}, each at ${LATENCIES_MS.join(', ')} ms ` +
     `(${((performance.now() - started) / 1_000).toFixed(1)} s)`,
@@ -121,7 +132,7 @@ for (const family of ['blind', 'progress', 'speed'] as const) {
   );
   for (const { index, summary } of ranked.slice(0, 5)) {
     console.log(
-      `  ${runs[index]?.setting.label}: ${formatSummary(summary)}, unfilled ${unfilledByRun[index]}`,
+      `  ${runs[index]?.setting.label}: ${formatSummary(summary)}, unfilled ${(unfilledAtByRun[index] ?? []).filter((t) => t < splitMs).length}`,
     );
   }
   const chosen = pickBest(candidates, MIN_CHOOSING_TRADES);
@@ -146,7 +157,7 @@ for (const [family, index] of best) {
 
 const enoughDays = spanMs >= MIN_DAYS * 86_400_000;
 console.log(
-  `\nReady to judge: ${enoughDays && judgedEnough && best.size > 0 ? 'yes' : 'no'} ` +
+  `\nReady to judge: ${enoughDays && judgedEnough && best.size === 3 ? 'yes' : 'no'} ` +
     `(${hours(spanMs)} of ${MIN_DAYS * 24} h of data; ` +
-    `at least ${MIN_JUDGING_TRADES} judging trades per chosen setting: ${judgedEnough && best.size > 0 ? 'yes' : 'no'})`,
+    `at least ${MIN_JUDGING_TRADES} judging trades per chosen setting: ${judgedEnough && best.size === 3 ? 'yes' : 'no'})`,
 );

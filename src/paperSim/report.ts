@@ -7,6 +7,8 @@ export type TradeSummary = {
   readonly medianPnl: bigint;
   readonly p10Pnl: bigint;
   readonly p90Pnl: bigint;
+  readonly worstTenthMeanPnl: bigint;
+  readonly bestFiveTotalPnl: bigint;
   readonly wins: number;
   readonly graduated: number;
   readonly gaps: number;
@@ -16,16 +18,21 @@ export type TradeSummary = {
 const quantile = (sorted: readonly bigint[], p: number): bigint =>
   sorted[Math.floor(p * (sorted.length - 1))] ?? 0n;
 
+const meanOf = (values: readonly bigint[]): bigint =>
+  values.length === 0 ? 0n : values.reduce((sum, v) => sum + v, 0n) / BigInt(values.length);
+
 export const summarizeTrades = (trades: readonly SimulatedTrade[]): TradeSummary => {
   const pnls = trades.map(headlinePnl).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const totalPnl = pnls.reduce((sum, p) => sum + p, 0n);
   return {
     trades: trades.length,
     totalPnl,
-    meanPnl: trades.length === 0 ? 0n : totalPnl / BigInt(trades.length),
+    meanPnl: meanOf(pnls),
     medianPnl: quantile(pnls, 0.5),
     p10Pnl: quantile(pnls, 0.1),
     p90Pnl: quantile(pnls, 0.9),
+    worstTenthMeanPnl: meanOf(pnls.slice(0, Math.max(1, Math.ceil(pnls.length / 10)))),
+    bestFiveTotalPnl: pnls.slice(-5).reduce((sum, p) => sum + p, 0n),
     wins: pnls.filter((p) => p > 0n).length,
     graduated: trades.filter((t) => t.outcome.kind === 'graduated').length,
     gaps: trades.filter((t) => t.outcome.kind === 'gap').length,
@@ -74,7 +81,11 @@ export const formatSummary = (s: TradeSummary): string =>
         `median ${formatSol(s.medianPnl)}`,
         `p10 ${formatSol(s.p10Pnl)}`,
         `p90 ${formatSol(s.p90Pnl)}`,
+        `worst 10% mean ${formatSol(s.worstTenthMeanPnl)}`,
         `wins ${Math.round((100 * s.wins) / s.trades)}%`,
         `graduated ${s.graduated} (at last curve price ${formatSol(s.optimisticTotalPnl)} total)`,
         `gaps ${s.gaps}`,
+        ...(s.totalPnl > 0n && s.totalPnl - s.bestFiveTotalPnl <= 0n
+          ? ['POSITIVE ONLY THROUGH ITS 5 BEST TRADES']
+          : []),
       ].join(', ');

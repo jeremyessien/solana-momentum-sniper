@@ -93,7 +93,9 @@ Launches have come from the chain since #80, which changes what the simulator sh
 - **Rules decide when a snapshot arrives**, as a live bot reacting to updates would. The one timer is the longest hold. A rule sees only the current time, the launch time, the current progress and the progress at an earlier moment it names. It can't ask about a later moment, so it can't look ahead.
 - **One trade per coin per rule.** Entering again after an exit would make trades on the same coin depend on each other.
 - **Our buy is kept in the curve until we sell.** Other traders' net token flow is taken as recorded. Since curve trades keep vToken × vQuote constant, the sell is priced on the recorded state with our tokens taken out and the quote side scaled to keep the product. With no trades in between, that gives back our buy, less rounding. Selling into the recorded state instead would charge our price impact twice. How others would have reacted to our buy is still ignored, which is optimistic.
-- **Data holes are the time between sessions and Helius gaps.** A trade whose time from decision to exit fill touches one is reported as a gap trade, and the headline values it at zero.
+- **The curve ends for us before it ends on record.** With our tokens out, the curve would have sold out as soon as others had bought all but what we hold. From the fill to the sell's fill, a state like that counts as graduation, even if others sold back down afterwards. A buy for more than the curve has left takes the rest and completes it, so it's held through graduation, charged the whole budget.
+- **Take-profit counts from the state the buy filled on.** The bot knows that once the buy lands, and exits are only considered after that.
+- **Data holes are the time between sessions and Helius gaps.** A gap never restored, in a session that crashed, ends where that session's data ends. A trade whose time from decision to exit fill touches one is reported as a gap trade, and the headline values it at zero.
 - **Transaction cost: 150,000 lamports per transaction.** On 24 recent Pump buys and sells, fees were 20,000 lamports at the median for buys, 42,374 for sells, and 146,597 at p90 for sells. 2 of the 24 paid a Jito tip. At 0.1 SOL this is 0.15% per side, small next to the 1.25% curve fee.
 - **Progress** is the share of `initialRealTokenReserves` (793.1M tokens) sold. Every live snapshot on the Mac's data so far has vToken − realToken equal to 279.9M tokens, the constant this assumes.
 
@@ -103,7 +105,7 @@ The grids are fixed here, before any results:
 - Progress threshold: enter when progress is at least 10, 20 or 30% within 60 or 180 s of launch. Exit at +15 or +30 progress points, a 20 or 40% loss on the sale value, or after 2 or 10 minutes (48 settings).
 - Speed: enter when progress rose at least 5, 10 or 20 points over the last 10 or 30 s, once the coin is that old. Same exits (48 settings).
 
-That's 101 settings, each run at three latencies. Settings are chosen on the first 60% of the time, by total result at 900 ms among settings with at least 30 trades there. Only the best setting of each family is shown on the last 40%.
+That's 101 settings, each run at three latencies. Each summary gives the median, p10, p90 and the mean of the worst 10% of trades, and flags a positive total that its 5 best trades alone account for. Settings are chosen on the first 60% of the time, by total result at 900 ms among settings with at least 30 trades there. Only the best setting of each family is shown on the last 40%.
 
 ## What comes after
 
