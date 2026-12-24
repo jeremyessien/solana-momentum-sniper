@@ -1,0 +1,88 @@
+# Paper simulator v0: curve-only trades on recorded data
+
+Accepted, 24 December 2026. Issue #62, tracked by #37.
+
+## 1. The problem
+
+Before real money is involved, we need evidence that some trading rule makes money after fees. The observer records every coin's bonding-curve state at each slot where it changed. Buys and sells on the curve follow a fixed formula on those reserves. So for any trade that **enters and exits while the coin is still on the curve**, we can price what it would have paid and received from data we already have, under the fill and latency assumptions below. No live trading is needed and nothing is at risk.
+
+v0 answers one question: on recorded data, does any simple curve-only rule end up positive after every cost, out of sample, by enough to matter?
+
+v0 does not cover:
+- **Trades held past graduation.** After graduation the coin trades on PumpSwap, and the observer doesn't record PumpSwap prices. These trades stay in the headline result at the pessimistic value (zero), and are also reported separately with an optimistic value. Leaving them out would judge a rule only on the coins that didn't graduate, which is choosing by outcome.
+- **Live execution.** Real latency, failed transactions and competition with other bots are modelled, not measured. That's the job of the next stage: live paper trading.
+
+## 2. Alternatives
+
+The three options differ in when they run, how data reaches them, and how much code they share with a future live strategy.
+
+**A. Offline batch simulator.** A script reads the observer's SQLite file read-only, replays each coin's snapshots through a rule, and prints results.
+- For: zero risk to the running bot. One run tests many rules and parameters over all the data, in minutes. Reproducible.
+- Against: latency is a model, not a measurement. It only works for trades that stay on the curve.
+
+**B. Live paper trader inside the observer.** It consumes `curveObserved` events as they arrive and records hypothetical fills in real time.
+- For: latency comes from the real event stream, so it's the closest thing to production.
+- Against: one parameter set per run, and each test takes days. It couples experimental code to the bot collecting our data, where a bug could cost data. Iterating is slow at exactly the stage when we need to iterate quickly.
+
+**C. Replay engine over a shared strategy interface.** Rules are written as `decide(history) → action`, fed by stored snapshots offline now and by live events later.
+- For: the code that passes the test is the code that trades later.
+- Against: it builds the live interface before we know any rule is worth keeping. That's premature abstraction.
+
+**Choice: A, with each rule written as a pure function of the snapshots seen so far.** If a rule survives, moving it to C is a small refactor. B becomes the next stage, for one surviving rule only.
+
+## 3. Minimum coupling
+
+What the simulator actually needs:
+- Read-only access to four tables: `launches` (id, class, detected time, session, end reason), `curve_snapshots` (slot, observed time, source, reserves, complete), `feed_gaps` and `sessions` (to exclude periods with missing data). It doesn't import the store module, the tracker or the observer. It's a separate reader with its own small row types.
+- Pure functions for curve maths: `quoteBuy(reserves, solIn, fees)` and `quoteSell(reserves, tokensIn, fees)` over `bigint`, with no I/O.
+- Fees as a function of the curve state, passed in. For now that function returns the flat 95 + 30 basis points measured on chain. If rates turn out to change near graduation, only that function changes. No RPC inside the simulator.
+- A rule is a function `(position, snapshotsSoFar) → 'buy' | 'sell' | 'hold'`, where position is empty or holds the entry price, size and time. It never receives the coin's future.
+- Replay goes by `observed_at_ms`, not by slot. A snapshot from a catch-up read (`source` is `initial_read` or `backfill`) describes an earlier slot but only reached the bot when it was observed. A rule may act on it only from that moment. Ordering by slot alone would let a rule react to a state it couldn't have seen yet live.
+
+## 4. Failure modes and how each is handled
+
+- **Data gaps.** A coin with a feed gap or a crashed session while a simulated position is open could hide a dump. Those trades are never filled across a gap. They're counted per rule and reported next to the result, and the headline also gives them the pessimistic value. Gaps tend to come at busy moments, so dropping them quietly would flatter a momentum rule.
+- **Coins the observer gave up on.** Coins that ended `at_capacity` or `subscribe_failed` have no or partial data. They're also more likely in busy periods. Their count is reported per run, so a run where many were lost is visible.
+- **Window end while holding.** The observer stops after 30 minutes. A trade still open then is closed at the last snapshot and flagged, and is reported both included and excluded.
+- **Graduation while holding.** On the curve, `complete = 1` means no more sells. Valued two ways: optimistic at the last curve price, pessimistic at zero. The headline uses zero.
+- **Several trades in one slot.** The observer keeps one state per slot. The simulator can't see the order inside a slot. A decision made when a snapshot is observed fills at the curve state at slot s + L, where s is the newest slot seen at that moment and L is the latency below. That state is the latest snapshot at or before s + L. If none exists yet when the bot would have sent the trade, the fill is the state at s.
+- **Our own trade moves the price.** The buy is priced with our size against the fill-slot reserves. The sell uses the later reserves plus the tokens we hold. Later traders' reaction to our buy is ignored, which is optimistic, and stated as such.
+- **Rounding.** The curve uses integer maths with specific rounding. Wrong rounding is a small error, but systematic. It's checked against real transactions (section 7), and those trades become test fixtures for `quoteBuy` and `quoteSell`.
+- **Tiny samples.** A handful of lucky coins can make anything look good. Every result reports the trade count, the median and the spread, not just the mean, plus a time-based out-of-sample split.
+- **Overfitting.** Parameters are chosen on the earlier part of the data and judged only on the later part. Each rule gets a small grid of parameter values, fixed before the first run and at most about 50 combinations per rule. The report states how many combinations were tried, so the best result can be read against that number. Only the single best setting per rule is judged on the later part.
+
+## 5. Cost
+
+With Mayhem skipped, the observer should store a few hundred thousand snapshots a day. The earlier 1 million a day included Mayhem coins, which made up 69% of updates. The real figure will be measured on the Mac's data. The simulator streams one coin at a time: each rule is one pass over the coin's snapshots, so cost is rules × snapshots. Each step is a few integer operations. Millions of steps per second in Node, so 3 days of data and three rules with their grids should take minutes. Memory holds one coin's snapshots at a time.
+
+## 6. Adversarial review
+
+1. **The latency model may be too kind.** Real bots react within the same slot, and our transaction may land several slots later or fail. Mitigation: fill no earlier than two slots after the decision slot, and also report one and four slots. A rule whose profit disappears between one and four slots depends on speed we may not have, and isn't taken forward. Each trade also pays a fixed transaction cost (base fee plus priority fee, set deliberately high).
+2. **Momentum here may be manufactured.** A coin rising fast may be a coordinated pump where late buyers are exit liquidity. The simulator only sees reserves, not who traded. Mitigation: the out-of-sample split, plus reporting the worst 10% of trades next to the average. A rule that works only through a few big wins with many total losses is flagged.
+3. **Fees read wrong would invent profit.** Fees go both ways: a 1.25% fee on each side is 2.5% per round trip, which wipes out many apparent edges. Mitigation: fees come from the chain and are checked against real buy and sell transactions before any result is trusted.
+
+## 7. Ground truth to verify before code
+
+| Assumption | How it gets checked | Status |
+|---|---|---|
+| Curve buy/sell is constant product on virtual reserves, with known integer rounding | Checked 24 December. On 3,495 consecutive snapshot pairs from the Mac's data, k = vToken × vQuote never decreased and real and virtual reserves always moved by the same amount. On 54 real trades over three coins, working back from Pump.fun's TradeEvent reserves: every sell paid exactly `floor(vQuote × tokens / (vToken + tokens))` (40 of 40). Every exact-tokens buy (BuyV3) got exactly `floor(vToken × sol / (vQuote + sol))` (4 of 4). The exact-SOL-in buys came out about one lamport's worth of tokens short (10 of 10, about 1 part in 100 million), which is negligible here | Verified |
+| Curve fee is 1.25% per side (0.95% protocol + 0.30% creator), on top of the curve amount for a buy and taken out of it for a sell | Checked 24 December on the same 54 trades across nine buy and sell instruction variants, using the TradeEvent's own fields. All showed `fee_basis_points = 95` and `creator_fee_basis_points = 30`, and every fee equalled `ceil(sol × bps / 10000)` exactly. A direct SellV2's balance changes agree: the recipients got 0.475% + 0.475% + 0.300%. On 30 more single-trade buys, the curve received exactly the TradeEvent's SOL, and the buyer paid that plus both fees on top. Two of those balanced to the lamport: 4,543,209 into the curve plus 43,161 and 13,630 in fees from a 4,600,000 spend. The others carried extra rent and tips from the tool used. Not yet checked: whether rates change late in a coin's curve, since none of these coins were near graduation | Verified away from graduation; near graduation to do |
+| The extra 0.45% "platform fee" applies only to trades through the Pump.fun app, not to direct program calls | No platform fee appears in the TradeEvent or the program's transfers. The extra 0.444% on one sell went to a third-party account, most likely the trading tool that user used | Consistent; recheck on our own transactions |
+| Creating the token account costs rent, refunded when it's closed | Standard SPL behaviour. Confirm the amount on a real transaction | To do |
+| A snapshot is the account state after its slot | accountSubscribe at confirmed commitment sends post-slot state. Cross-check with a transaction's post-balances | To do |
+
+The fee figures were first taken from secondary sources (cryptoslate.com, smithii.io, solbotrank.com and ripr.trade fee pages, December 2026). The rows marked verified now rest on on-chain data instead. The checks were one-off scripts over recent trades on the three busiest coins in the Mac's data. They get redone properly with the simulator: a capture script saves the real trades as fixtures, and the `quoteBuy` and `quoteSell` tests replay them, so anyone can rerun the check.
+
+## Decisions
+
+1. **Simulated trade size: 0.1 SOL.** That's about what a capped pilot would risk per trade. Size matters because our own buy moves the price.
+2. **First rules: a short list, fixed before any results are looked at, all curve-only.**
+   - Progress threshold: buy when progress first crosses X% within T seconds of launch. Sell at progress Y, after H seconds, or on a stop at −Z%.
+   - Speed: buy when progress rose by at least D points in the last S seconds. Same exits.
+   - Blind entry: the baseline. Buy at the first snapshot, sell after H seconds. This shows what fees and drift do on their own, and any real rule has to beat it.
+3. **Data before judging: at least 3 days, and at least 100 trades per rule in the judging part.** The first 60% of the time is for choosing parameters, the last 40% for judging them. Coin count isn't the limit: the first hour on the Mac saw about 77 standard coins an hour, roughly 1,850 a day. What limits it is how many coins a rule actually trades. Of those first 90 coins, 56% reached 30% progress, 17% reached 50% and 8% reached 70% (only 7 coins, so a rough figure), so a rule that buys late may need more than 3 days to reach 100 trades. A rule short of 100 waits for more data.
+4. **A forward check before any real money.** A rule that looks profitable is run again, unchanged, on the days after the first judgement, which it has never seen. It goes to the capped pilot only if it still clears costs there. These first 3 days fall over Christmas, and memecoin profits come from a few big winners that a short window can miss or catch by luck, so the second check isn't optional.
+
+## What comes after
+
+If a rule survives v0 out of sample, the next stage is a live paper trader running that one rule next to the observer, recording what it would have done in real time. Real money comes only after that agrees with v0.
