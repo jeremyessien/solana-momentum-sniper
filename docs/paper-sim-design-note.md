@@ -1,6 +1,6 @@
 # Paper simulator v0: curve-only trades on recorded data
 
-Draft, 24 December 2026. Tracked by #37. This note is for review before any code is written.
+Accepted, 24 December 2026. Issue #62, tracked by #37.
 
 ## 1. The problem
 
@@ -71,14 +71,14 @@ With Mayhem skipped, the observer should store a few hundred thousand snapshots 
 
 The fee figures were first taken from secondary sources (cryptoslate.com, smithii.io, solbotrank.com and ripr.trade fee pages, December 2026). The rows marked verified now rest on on-chain data instead.
 
-## Decisions for the operator
+## Decisions
 
-1. **Simulated trade size.** Proposal: 0.1 SOL, about what a capped pilot would risk per trade. Size matters because our own buy moves the price.
-2. **First rules to test.** Proposal: a short list fixed before looking at results, all curve-only.
+1. **Simulated trade size: 0.1 SOL.** That's about what a capped pilot would risk per trade. Size matters because our own buy moves the price.
+2. **First rules: a short list, fixed before any results are looked at, all curve-only.**
    - Progress threshold: buy when progress first crosses X% within T seconds of launch. Sell at progress Y, after H seconds, or on a stop at −Z%.
    - Speed: buy when progress rose by at least D points in the last S seconds. Same exits.
-   - Do nothing: baseline. Buy at the first snapshot, sell after H seconds. This shows what fees and drift alone do.
-3. **How much data before judging.** Proposal: at least 7 days and 2,000 standard coins, split into the first 60% for choosing parameters and the last 40% for judging them.
+   - Do nothing: the baseline. Buy at the first snapshot, sell after H seconds. This shows what fees and drift do on their own.
+3. **Data before judging: at least 7 days and 2,000 standard coins.** The first 60% is for choosing parameters, the last 40% for judging them.
 
 ## What comes after
 
