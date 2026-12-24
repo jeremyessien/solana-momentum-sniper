@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { createSystemClock } from './infrastructure/clock/clock.js';
 import { loadConfig } from './infrastructure/config/configLoader.js';
+import { createReadPowerSource } from './infrastructure/host/powerSource.js';
 import { createLogger, type Logger } from './infrastructure/logger/logger.js';
 import { createFetchAccounts, createFetchSlot } from './infrastructure/solana/fetchAccounts.js';
 import { heliusEndpoints, redactApiKey } from './infrastructure/solana/heliusEndpoints.js';
@@ -150,6 +151,7 @@ const main = async (): Promise<number> => {
         fetchSlot: createFetchSlot(endpoints.http),
         createInternalId: () => randomUUID(),
         notify: (text) => alerts.notify(escapeHtml(text)),
+        readPowerSource: createReadPowerSource(),
         signal: controller.signal,
       });
       if (outcome.kind === 'refused_to_start') {

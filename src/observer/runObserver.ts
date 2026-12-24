@@ -9,6 +9,7 @@ import {
   PUMP_GLOBAL_ADDRESS,
 } from '../curveTracker/decodePumpGlobal.js';
 import type { Clock } from '../infrastructure/clock/clock.js';
+import type { ReadPowerSource } from '../infrastructure/host/powerSource.js';
 import type { Logger } from '../infrastructure/logger/logger.js';
 import type { ReadAccounts, ReadSlot } from '../infrastructure/solana/fetchAccounts.js';
 import {
@@ -38,6 +39,7 @@ export type ObserverDeps = {
   readonly notify: (text: string) => void;
   readonly signal: AbortSignal;
   readonly connectRpc?: ConnectRpcSocket;
+  readonly readPowerSource?: ReadPowerSource;
 };
 
 export type ObserverOutcome =
@@ -269,6 +271,33 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     }
   };
 
+  let onBatterySinceMs: number | undefined;
+  let readingPower = false;
+  // Read in the background so a slow pmset never delays the watchdog. An unreadable answer keeps
+  // the last known state.
+  const refreshPowerSource = (): void => {
+    const read = deps.readPowerSource;
+    if (read === undefined || readingPower) return;
+    readingPower = true;
+    const askedAtMs = clock.monotonicMs();
+    void read()
+      .then((source) => {
+        if (source === 'battery' && onBatterySinceMs === undefined) {
+          onBatterySinceMs = askedAtMs;
+          logger.warn('running on battery power');
+        } else if (source === 'ac' && onBatterySinceMs !== undefined) {
+          onBatterySinceMs = undefined;
+          logger.info('back on mains power');
+        }
+      })
+      .catch((error: unknown) =>
+        logger.warn({ err: describeError(error) }, 'power source read failed'),
+      )
+      .finally(() => {
+        readingPower = false;
+      });
+  };
+
   let watchdog: WatchdogState = initialWatchdogState;
   const runWatchdog = async (): Promise<void> => {
     while (!statsStop.signal.aborted) {
@@ -277,6 +306,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
       } catch {
         return;
       }
+      refreshPowerSource();
       const result = evaluateWatchdog(watchdog, {
         nowMs: clock.monotonicMs(),
         startedAtMs,
@@ -284,6 +314,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         lastNotificationAtMs,
         blocks: subscriptions.subscribed().length,
         heliusDownSinceMs,
+        onBatterySinceMs,
         ...heliusUsage(),
         dataErrors: tracker.stats().decodeFailures + invariantViolations,
         refusedSubscriptions,
