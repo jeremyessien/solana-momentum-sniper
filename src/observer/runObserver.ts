@@ -167,13 +167,29 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     subscriptions,
     fetchAccounts,
     emit: (event) => {
-      if (event.type === 'snapshot') {
-        if (event.snapshot.source === 'notification') lastNotificationAtMs = clock.monotonicMs();
-        checkSnapshot(event);
-        store.recordSnapshot(event.snapshot);
-      } else {
-        flaggedMints.delete(event.ended.mint);
-        store.recordTrackingEnded(event.ended);
+      switch (event.type) {
+        case 'snapshot':
+          if (event.snapshot.source === 'notification') lastNotificationAtMs = clock.monotonicMs();
+          checkSnapshot(event);
+          store.recordSnapshot(event.snapshot);
+          return;
+        case 'ended':
+          flaggedMints.delete(event.ended.mint);
+          store.recordTrackingEnded(event.ended);
+          return;
+        case 'decode_failed':
+          logger.warn(
+            {
+              mint: event.mint,
+              curve: event.curveAddress,
+              error: event.error,
+              bytes: event.bytes,
+            },
+            'curve account did not decode',
+          );
+          return;
+        default:
+          return event satisfies never;
       }
     },
   });

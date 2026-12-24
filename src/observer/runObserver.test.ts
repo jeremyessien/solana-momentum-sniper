@@ -355,6 +355,22 @@ describe('a normal run', () => {
     expect(h.pendingTimers()).toBe(0);
   });
 
+  test('an account that does not decode is logged once for the coin, with its size', async () => {
+    const h = setup();
+    await settle();
+    h.frame(createFrameFor(standard));
+    await settle();
+    h.notify(standard, 101, '');
+    h.notify(standard, 102, '');
+    await settle();
+    await h.stop();
+
+    const undecoded = h.logLines.filter((line) => line.includes('curve account did not decode'));
+    expect(undecoded).toHaveLength(1);
+    expect(undecoded[0]).toContain(`"mint":"${standard.mint}"`);
+    expect(undecoded[0]).toContain('"bytes":0');
+  });
+
   test('a snapshot that breaks the reserve invariant is stored and logged once for the coin', async () => {
     const h = setup();
     await settle();
