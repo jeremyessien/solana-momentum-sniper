@@ -79,7 +79,8 @@ for (const launchId of coins.launchIds) {
     else if (replay.kind === 'unfilled') unfilledAtByRun[i]?.push(history.value.detectedAtMs);
   }
 }
-const firstDetectedMs = detectedAtMs.length === 0 ? 0 : Math.min(...detectedAtMs);
+const firstDetectedMs =
+  detectedAtMs.length === 0 ? 0 : detectedAtMs.reduce((a, b) => Math.min(a, b));
 const lost = db
   .prepare(
     `SELECT coalesce(sum(snapshots_dropped), 0) AS dropped, coalesce(sum(snapshots_refused), 0) AS refused
@@ -91,7 +92,9 @@ db.close();
 
 const hours = (ms: number) => (ms / 3_600_000).toFixed(1);
 const spanMs =
-  detectedAtMs.length === 0 ? 0 : Math.max(...detectedAtMs) - Math.min(...detectedAtMs);
+  detectedAtMs.length === 0
+    ? 0
+    : detectedAtMs.reduce((a, b) => Math.max(a, b)) - detectedAtMs.reduce((a, b) => Math.min(a, b));
 const splitMs = splitTimeMs(detectedAtMs, CHOOSE_FRACTION);
 
 console.log(`Coins found at creation and replayed: ${detectedAtMs.length}, ${snapshots} snapshots`);

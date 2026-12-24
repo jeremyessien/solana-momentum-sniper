@@ -315,6 +315,10 @@ describe('replayCoin', () => {
     const trade = tradeOf(replayCoin(history, late, settings()));
     expect(trade.cost).toBe(SOL / 10n + 150_000n);
     expect(trade.outcome).toEqual({ kind: 'graduated', lastCurveProceeds: undefined });
+    const hole = { fromMs: T0 + 1_100, toMs: T0 + 1_500 };
+    expect(tradeOf(replayCoin(history, late, settings({ holes: [hole] }))).outcome.kind).toBe(
+      'gap',
+    );
   });
 
   test('take-profit counts from the state the buy filled on', () => {

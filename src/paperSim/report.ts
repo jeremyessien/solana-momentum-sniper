@@ -43,8 +43,8 @@ export const summarizeTrades = (trades: readonly SimulatedTrade[]): TradeSummary
 // Coins detected before this time choose the settings; the rest judge them.
 export const splitTimeMs = (detectedAtMs: readonly number[], fraction: number): number => {
   if (detectedAtMs.length === 0) return 0;
-  const first = Math.min(...detectedAtMs);
-  const last = Math.max(...detectedAtMs);
+  const first = detectedAtMs.reduce((a, b) => Math.min(a, b));
+  const last = detectedAtMs.reduce((a, b) => Math.max(a, b));
   return first + fraction * (last - first);
 };
 

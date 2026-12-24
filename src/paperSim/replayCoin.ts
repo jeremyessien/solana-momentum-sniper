@@ -164,7 +164,10 @@ export const replayCoin = (
     // A buy for more than the curve has left takes the rest and completes it, leaving us holding
     // through graduation. Charged the whole budget, which is the most it could cost.
     if (buy.error.kind !== 'exceeds_curve') return { kind: 'unfilled', reason: 'quote_failed' };
-    return traded(settings.sizeLamports + settings.txFeeLamports, {
+    const fullCost = settings.sizeLamports + settings.txFeeLamports;
+    if (overlapsHole(settings.holes, enteredAtMs, filledAtMs))
+      return traded(fullCost, { kind: 'gap' });
+    return traded(fullCost, {
       kind: 'graduated',
       lastCurveProceeds: undefined,
     });
