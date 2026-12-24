@@ -20,6 +20,17 @@ export type CurveStoreStats = {
   readonly snapshotsRefused: number;
 };
 
+export type PeriodCounts = {
+  readonly launchesByClass: Readonly<Record<string, number>>;
+  readonly migratedWhileTracked: number;
+  readonly migrationsReported: number;
+  readonly gaps: readonly {
+    readonly feed: Feed;
+    readonly count: number;
+    readonly downMs: number;
+  }[];
+};
+
 export type CurveStore = {
   readonly startSession: () => void;
   readonly endSession: (reason: string) => void;
@@ -32,6 +43,7 @@ export type CurveStore = {
   readonly flush: () => void;
   readonly start: (signal: AbortSignal) => Promise<void>;
   readonly stats: () => CurveStoreStats;
+  readonly countPeriod: (from: Date, to: Date) => PeriodCounts;
 };
 
 export type CurveStoreConfig = {
@@ -102,6 +114,25 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
   const closeFeedGap = db.prepare(`
     UPDATE feed_gaps SET restored_at_ms = ?
      WHERE session_id = ? AND feed = ? AND restored_at_ms IS NULL
+  `);
+
+  const launchesByClass = db.prepare(`
+    SELECT coalesce(curve_class, 'unknown') AS class, count(*) AS n FROM launches
+     WHERE detected_at_ms >= ? AND detected_at_ms < ? GROUP BY 1
+  `);
+  const migratedCount = db.prepare(`
+    SELECT count(*) AS n FROM launches
+     WHERE end_reason = 'migrated' AND ended_at_ms >= ? AND ended_at_ms < ?
+  `);
+  const migrationsReported = db.prepare(`
+    SELECT count(*) AS n FROM pump_migrations WHERE reported_at_ms >= ? AND reported_at_ms < ?
+  `);
+  const gapTotals = db.prepare(`
+    SELECT feed, count(*) AS n,
+           sum(min(coalesce(restored_at_ms, :to), :to) - max(dropped_at_ms, :from)) AS down_ms
+      FROM feed_gaps
+     WHERE session_id = :session AND dropped_at_ms < :to AND coalesce(restored_at_ms, :to) > :from
+     GROUP BY feed ORDER BY feed
   `);
 
   const writeBatch = db.transaction(
@@ -251,5 +282,26 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
       snapshotsDropped,
       snapshotsRefused,
     }),
+    countPeriod: (from, to) => {
+      const range = [from.getTime(), to.getTime()] as const;
+      const classes = launchesByClass.all(...range) as { class: string; n: bigint }[];
+      const migrated = migratedCount.get(...range) as { n: bigint };
+      const reported = migrationsReported.get(...range) as { n: bigint };
+      const gaps = gapTotals.all({
+        from: range[0],
+        to: range[1],
+        session: requireSession(),
+      }) as { feed: Feed; n: bigint; down_ms: bigint }[];
+      return {
+        launchesByClass: Object.fromEntries(classes.map((row) => [row.class, Number(row.n)])),
+        migratedWhileTracked: Number(migrated.n),
+        migrationsReported: Number(reported.n),
+        gaps: gaps.map((row) => ({
+          feed: row.feed,
+          count: Number(row.n),
+          downMs: Number(row.down_ms),
+        })),
+      };
+    },
   };
 };

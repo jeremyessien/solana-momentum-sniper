@@ -1,55 +1,47 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { wireActivityTracker } from './activity/wireActivityTracker.js';
-import { wireDetection } from './detection/wireDetection.js';
-import { wireEnrichment } from './enrichment/wireEnrichment.js';
 import { createSystemClock } from './infrastructure/clock/clock.js';
 import { loadConfig } from './infrastructure/config/configLoader.js';
-import { createEventBus } from './infrastructure/eventBus/eventBus.js';
-import { createHeliusAdapter } from './infrastructure/helius/heliusAdapter.js';
-import { createKitSubscriptionSource } from './infrastructure/helius/kitSubscriptionSource.js';
 import { createLogger, type Logger } from './infrastructure/logger/logger.js';
-import { createRugCheckClient } from './infrastructure/rugcheck/rugCheckClient.js';
-import { scheduleDailyPrune } from './infrastructure/store/dailyPrune.js';
-import { createSqliteEventStore } from './infrastructure/store/eventStore.js';
-import { wireStore } from './infrastructure/store/wireStore.js';
+import { createFetchAccounts } from './infrastructure/solana/fetchAccounts.js';
+import { heliusEndpoints, redactApiKey } from './infrastructure/solana/heliusEndpoints.js';
+import { openDatabase } from './infrastructure/store/openDatabase.js';
+import { acquireProcessLock, type ProcessLock } from './infrastructure/store/processLock.js';
 import {
   createGrammyBotApi,
   createTelegramClient,
   type TelegramClient,
 } from './infrastructure/telegram/telegramClient.js';
-import { wireTelegramNotifications } from './interface/wireTelegramNotifications.js';
-import type { EventMap } from './shared/eventMap.js';
-import { PUMP_FUN_PROGRAM_ID } from './shared/launchpadPrograms.js';
-import { wireStrategy } from './strategy/wireStrategy.js';
+import { runObserver } from './observer/runObserver.js';
 
-const SHUTDOWN_GOODBYE_TIMEOUT_MS = 5_000;
-const STARTUP_SEND_TIMEOUT_MS = 5_000;
+const TELEGRAM_SEND_TIMEOUT_MS = 5_000;
 const FATAL_ALERT_TIMEOUT_MS = 2_000;
 
+const escapeHtml = (text: string): string =>
+  text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
 let activeLogger: Logger | null = null;
-let activeTelegramClient: TelegramClient | null = null;
+let activeTelegram: TelegramClient | null = null;
+
+const sendWithin = async (text: string, timeoutMs: number): Promise<void> => {
+  if (activeTelegram === null) return;
+  await Promise.race([
+    activeTelegram.sendMessage(text).catch((err: unknown) => {
+      activeLogger?.warn({ err: redactApiKey(String(err)) }, 'telegram send failed');
+    }),
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs).unref()),
+  ]);
+};
 
 const handleFatal = async (label: string, err: Error): Promise<void> => {
+  const message = redactApiKey(err.message);
   if (activeLogger !== null) {
-    activeLogger.fatal({ err: err.message, stack: err.stack }, label);
+    activeLogger.fatal({ err: message, stack: redactApiKey(err.stack ?? '') }, label);
   } else {
-    console.error(`FATAL [${label}]:`, err);
+    console.error(`FATAL [${label}]: ${message}`);
   }
-  if (activeTelegramClient !== null) {
-    try {
-      await Promise.race([
-        activeTelegramClient.sendMessage(`🚨 <b>moonscout fatal: ${label}</b>`),
-        new Promise<void>((resolve) => setTimeout(resolve, FATAL_ALERT_TIMEOUT_MS)),
-      ]);
-    } catch (alertErr) {
-      if (activeLogger !== null) {
-        const msg = alertErr instanceof Error ? alertErr.message : String(alertErr);
-        activeLogger.error({ alertErr: msg }, 'fatal alert send rejected unexpectedly');
-      }
-    }
-  }
+  await sendWithin(`🚨 <b>moonscout fatal: ${label}</b>`, FATAL_ALERT_TIMEOUT_MS);
   process.exit(1);
 };
 
@@ -57,189 +49,107 @@ process.on('uncaughtException', (err: Error) => {
   void handleFatal('uncaughtException', err);
 });
 process.on('unhandledRejection', (reason: unknown) => {
-  const err = reason instanceof Error ? reason : new Error(String(reason));
-  void handleFatal('unhandledRejection', err);
+  void handleFatal(
+    'unhandledRejection',
+    reason instanceof Error ? reason : new Error(String(reason)),
+  );
 });
 
-const main = async (): Promise<void> => {
-  const cfgResult = loadConfig();
-  if (cfgResult.kind === 'err') {
-    console.error('config load failed:', cfgResult.error.issues);
-    process.exit(1);
+const main = async (): Promise<number> => {
+  const loaded = loadConfig();
+  if (loaded.kind === 'err') {
+    console.error(`config did not load: ${loaded.error.issues.join('; ')}`);
+    return 1;
   }
-  const config = cfgResult.value;
-
+  const config = loaded.value;
   const logger = createLogger({
     level: config.LOG_LEVEL,
     isDevelopment: config.NODE_ENV !== 'production',
   });
   activeLogger = logger;
 
-  logger.info('moonscout starting');
-
-  const clock = createSystemClock();
-  const eventBus = createEventBus<EventMap>();
-
-  const ctrl = new AbortController();
-  const handleSignal = (signal: string): void => {
-    if (ctrl.signal.aborted) return;
+  const controller = new AbortController();
+  const onSignal = (signal: string): void => {
+    if (controller.signal.aborted) return;
     logger.info({ signal }, 'shutdown signal received');
-    ctrl.abort();
+    controller.abort();
   };
-  process.on('SIGINT', () => handleSignal('SIGINT'));
-  process.on('SIGTERM', () => handleSignal('SIGTERM'));
+  process.on('SIGINT', () => onSignal('SIGINT'));
+  process.on('SIGTERM', () => onSignal('SIGTERM'));
 
-  const recipientChatId = config.TELEGRAM_USER_ID_WHITELIST[0];
-  if (recipientChatId === undefined) {
-    logger.error('TELEGRAM_USER_ID_WHITELIST has no entries after parsing');
-    process.exit(1);
+  const recipient = config.TELEGRAM_USER_ID_WHITELIST[0];
+  if (recipient === undefined) {
+    logger.error('TELEGRAM_USER_ID_WHITELIST has no entries');
+    return 1;
   }
-
-  const telegramBotApi = createGrammyBotApi(config.TELEGRAM_BOT_TOKEN);
-  const telegramClient = createTelegramClient({
-    botApi: telegramBotApi,
-    recipientChatId,
+  const telegram = createTelegramClient({
+    botApi: createGrammyBotApi(config.TELEGRAM_BOT_TOKEN),
+    recipientChatId: recipient,
     logger,
   });
-  activeTelegramClient = telegramClient;
-
-  let botUsername: string;
   try {
-    botUsername = await telegramClient.getBotUsername();
-    logger.info({ botUsername }, 'telegram bot identity verified');
+    logger.info({ bot: await telegram.getBotUsername() }, 'telegram bot verified');
   } catch (err) {
-    logger.error(
-      { err: err instanceof Error ? err.message : String(err) },
-      'telegram bot token check failed; exiting',
-    );
-    process.exit(1);
+    logger.error({ err: redactApiKey(String(err)) }, 'telegram bot token check failed');
+    return 1;
   }
-
-  await Promise.race([
-    telegramClient.sendMessage(`🟢 <b>moonscout started</b>\n<b>Bot:</b> @${botUsername}`),
-    new Promise<void>((resolve) => setTimeout(resolve, STARTUP_SEND_TIMEOUT_MS)),
-  ]);
-
-  const rugcheckClient = createRugCheckClient({ clock });
+  activeTelegram = telegram;
 
   if (config.NODE_ENV === 'test' && config.DATABASE_PATH !== ':memory:') {
-    logger.error(
-      { path: config.DATABASE_PATH },
-      'refusing to open file-backed DB under NODE_ENV=test',
-    );
-    process.exit(1);
+    logger.error('refusing to open a file database under NODE_ENV=test');
+    return 1;
   }
+  let lock: ProcessLock | undefined;
   if (config.DATABASE_PATH !== ':memory:') {
     mkdirSync(dirname(config.DATABASE_PATH), { recursive: true });
-  }
-  const eventStore = createSqliteEventStore({ path: config.DATABASE_PATH, logger });
-  logger.info({ path: config.DATABASE_PATH }, 'event store opened');
-
-  wireStore({
-    subscribeToDetectedTokens: (h) => eventBus.subscribe('newTokenLaunchDetected', h),
-    subscribeToAnalysisCompleted: (h) => eventBus.subscribe('tokenAnalysisCompleted', h),
-    subscribeToTradeObserved: (h) => eventBus.subscribe('tokenTradeObserved', h),
-    subscribeToTrackingClosed: (h) => eventBus.subscribe('tokenTrackingClosed', h),
-    subscribeToStrategyDecision: (h) => eventBus.subscribe('strategyDecisionRecorded', h),
-    eventStore,
-    logger,
-    signal: ctrl.signal,
-  });
-
-  scheduleDailyPrune({
-    eventStore,
-    retentionMs: config.TRADE_RETENTION_DAYS * 24 * 60 * 60 * 1000,
-    clock,
-    logger,
-    signal: ctrl.signal,
-  });
-
-  const wsUrl = `wss://mainnet.helius-rpc.com/?api-key=${config.HELIUS_API_KEY}`;
-  const adapter = createHeliusAdapter({
-    source: createKitSubscriptionSource(wsUrl),
-    clock,
-    logger,
-    publishLog: (event) => eventBus.publish('rawProgramLogReceived', event),
-  });
-
-  wireDetection({
-    subscribeToRawLogs: (h) => eventBus.subscribe('rawProgramLogReceived', h),
-    publishToken: (t) => eventBus.publish('newTokenLaunchDetected', t),
-    clock,
-    logger,
-    idGenerator: () => randomUUID(),
-    signal: ctrl.signal,
-  });
-
-  wireEnrichment({
-    subscribeToDetectedTokens: (h) => eventBus.subscribe('newTokenLaunchDetected', h),
-    subscribeToTradeObserved: (h) => eventBus.subscribe('tokenTradeObserved', h),
-    subscribeToTrackingClosed: (h) => eventBus.subscribe('tokenTrackingClosed', h),
-    publishAnalysisCompleted: (a) => eventBus.publish('tokenAnalysisCompleted', a),
-    rugcheckClient,
-    clock,
-    logger,
-    signal: ctrl.signal,
-  });
-
-  wireStrategy({
-    subscribeToAnalysisCompleted: (h) => eventBus.subscribe('tokenAnalysisCompleted', h),
-    publishStrategyDecision: (d) => eventBus.publish('strategyDecisionRecorded', d),
-    clock,
-    logger,
-    signal: ctrl.signal,
-  });
-
-  wireActivityTracker({
-    subscribeToDetectedTokens: (h) => eventBus.subscribe('newTokenLaunchDetected', h),
-    subscribeToRawLogs: (h) => eventBus.subscribe('rawProgramLogReceived', h),
-    publishTradeObserved: (e) => eventBus.publish('tokenTradeObserved', e),
-    publishTrackingClosed: (e) => eventBus.publish('tokenTrackingClosed', e),
-    clock,
-    logger,
-    signal: ctrl.signal,
-  });
-
-  wireTelegramNotifications({
-    subscribeToDetectedTokens: (h) => eventBus.subscribe('newTokenLaunchDetected', h),
-    subscribeToAnalysisCompleted: (h) => eventBus.subscribe('tokenAnalysisCompleted', h),
-    subscribeToTrackingClosed: (h) => eventBus.subscribe('tokenTrackingClosed', h),
-    telegramClient,
-    clock,
-    logger,
-    signal: ctrl.signal,
-  });
-
-  logger.info({ programId: PUMP_FUN_PROGRAM_ID }, 'starting Helius adapter — pipeline live');
-
-  try {
-    await adapter.start(PUMP_FUN_PROGRAM_ID, { signal: ctrl.signal });
-  } catch (err) {
-    if (!ctrl.signal.aborted) {
-      logger.error(
-        { err: err instanceof Error ? err.message : String(err) },
-        'adapter failed unexpectedly',
+    const acquired = acquireProcessLock(`${config.DATABASE_PATH}.instance-lock`);
+    if (acquired.kind === 'err') {
+      logger.error({ reason: acquired.error }, 'another observer is already running');
+      await sendWithin(
+        `🚨 <b>moonscout did not start</b>\n${escapeHtml(acquired.error)}`,
+        TELEGRAM_SEND_TIMEOUT_MS,
       );
+      return 1;
     }
+    lock = acquired.value;
   }
 
-  logger.info('shutting down');
-  await Promise.race([
-    telegramClient.sendMessage('🔴 <b>moonscout stopped</b>'),
-    new Promise<void>((resolve) => setTimeout(resolve, SHUTDOWN_GOODBYE_TIMEOUT_MS)),
-  ]);
   try {
-    eventStore.close();
-  } catch (err) {
-    logger.warn(
-      { err: err instanceof Error ? err.message : String(err) },
-      'event store close failed',
-    );
+    const db = openDatabase({ path: config.DATABASE_PATH, logger });
+    try {
+      const endpoints = heliusEndpoints(config.HELIUS_API_KEY);
+      await sendWithin('🟢 <b>moonscout starting</b>', TELEGRAM_SEND_TIMEOUT_MS);
+      const outcome = await runObserver({
+        clock: createSystemClock(),
+        logger,
+        db,
+        rpcWsUrl: endpoints.ws,
+        fetchAccounts: createFetchAccounts(endpoints.http),
+        createInternalId: randomUUID,
+        notify: (text) => void sendWithin(escapeHtml(text), TELEGRAM_SEND_TIMEOUT_MS),
+        signal: controller.signal,
+      });
+      if (outcome.kind === 'refused_to_start') {
+        const reason = redactApiKey(outcome.reason);
+        logger.error({ reason }, 'observer refused to start');
+        await sendWithin(
+          `🚨 <b>moonscout refused to start</b>\n${escapeHtml(reason)}`,
+          TELEGRAM_SEND_TIMEOUT_MS,
+        );
+        return 1;
+      }
+      await sendWithin(`🔴 <b>moonscout stopped</b> (${outcome.reason})`, TELEGRAM_SEND_TIMEOUT_MS);
+      return outcome.reason === 'signal' ? 0 : 1;
+    } finally {
+      db.close();
+    }
+  } finally {
+    lock?.release();
+    logger.info('shutdown complete');
   }
-  logger.info('shutdown complete');
 };
 
-main().catch((err: unknown) => {
-  console.error('fatal error in main:', err);
-  process.exit(1);
-});
+main().then(
+  (code) => process.exit(code),
+  (err: unknown) => handleFatal('main', err instanceof Error ? err : new Error(String(err))),
+);

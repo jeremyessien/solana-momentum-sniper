@@ -31,6 +31,8 @@ export type PumpPortalConnectionConfig = {
   readonly logger: Logger;
   readonly subscribeMessages: readonly string[];
   readonly onFrame: (raw: string) => void;
+  readonly onDropped?: (at: Date) => void;
+  readonly onRestored?: (at: Date) => void;
   readonly url?: string;
   readonly connect?: ConnectPumpPortal;
 };
@@ -162,14 +164,23 @@ export const createPumpPortalConnection = (
 
   const reconnectUntilAborted = async (signal: AbortSignal): Promise<void> => {
     let backoffMs = INITIAL_BACKOFF_MS;
+    let dropped = false;
     while (!signal.aborted) {
       let openedAtMs: number | undefined;
       try {
         await runConnection(signal, () => {
           openedAtMs = clock.monotonicMs();
+          if (dropped) {
+            config.onRestored?.(clock.now());
+            dropped = false;
+          }
         });
       } catch (err) {
         if (signal.aborted) return;
+        if (!dropped) {
+          dropped = true;
+          config.onDropped?.(clock.now());
+        }
         if (openedAtMs !== undefined && clock.monotonicMs() - openedAtMs >= STABLE_CONNECTION_MS) {
           backoffMs = INITIAL_BACKOFF_MS;
         }

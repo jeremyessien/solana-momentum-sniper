@@ -594,3 +594,39 @@ describe('migrations and feed gaps', () => {
     ]);
   });
 });
+
+describe('period counts', () => {
+  test('counts launches by class, migrations and downtime inside the period only', () => {
+    const h = started();
+    const day = (ms: number) => new Date(T0 + ms);
+    h.store.recordSnapshot(snapshotOf(h.tracked('standard_traded'), 1n));
+    h.store.recordSnapshot(snapshotOf(h.tracked('mayhem_live'), 1n));
+    h.store.recordLaunch({ ...launchOf(fixture('mayhem_migrated')), detectedAt: day(-1) });
+    h.store.recordLaunch(launchOf(fixture('non_sol_quote_live')));
+    h.store.flush();
+    h.store.recordTrackingEnded({
+      ...endedOf(fixture('mayhem_live')),
+      reason: 'migrated',
+      endedAt: day(500),
+    });
+    h.store.recordMigration({ mint: 'A', signature: 'S1', reportedAt: day(-1) });
+    h.store.recordMigration({ mint: 'B', signature: 'S2', reportedAt: day(0) });
+    h.store.recordMigration({ mint: 'C', signature: 'S3', reportedAt: day(9_999) });
+    h.store.recordMigration({ mint: 'D', signature: 'S4', reportedAt: day(10_000) });
+    h.store.recordFeedDropped('helius', day(-1_000));
+    h.store.recordFeedRestored('helius', day(2_000));
+    h.store.recordFeedDropped('helius', day(9_000));
+    h.store.recordFeedDropped('pumpportal', day(3_000));
+    h.store.recordFeedRestored('pumpportal', day(4_000));
+
+    expect(h.store.countPeriod(day(0), day(10_000))).toEqual({
+      launchesByClass: { standard: 1, mayhem: 1, unknown: 1 },
+      migratedWhileTracked: 1,
+      migrationsReported: 2,
+      gaps: [
+        { feed: 'helius', count: 2, downMs: 3_000 },
+        { feed: 'pumpportal', count: 1, downMs: 1_000 },
+      ],
+    });
+  });
+});

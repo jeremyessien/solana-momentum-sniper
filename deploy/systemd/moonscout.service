@@ -10,8 +10,6 @@ Group=moonscout
 WorkingDirectory=/opt/moonscout
 ExecStart=/usr/local/bin/node /opt/moonscout/dist/main.js
 EnvironmentFile=/etc/moonscout/bot.env
-# systemd runs one copy at a time, so a lock left by a crash or reboot is always stale here.
-ExecStartPre=/bin/rm -f /var/lib/moonscout/moonscout.db.lock
 
 Restart=on-failure
 RestartSec=10

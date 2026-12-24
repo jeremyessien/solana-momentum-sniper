@@ -1,4 +1,3 @@
-import { type Address, address, createSolanaRpc } from '@solana/kit';
 import { curveAddressOf } from '../src/curveTracker/curveAddress.js';
 import {
   checkQuoteInvariant,
@@ -28,12 +27,12 @@ import {
   createAccountSubscriptionConnection,
   type RpcSocket,
 } from '../src/infrastructure/solana/accountSubscriptionConnection.js';
-import { heliusEndpoints, redactApiKey } from '../src/infrastructure/solana/heliusEndpoints.js';
+import { createFetchAccounts } from '../src/infrastructure/solana/fetchAccounts.js';
+import { heliusEndpoints } from '../src/infrastructure/solana/heliusEndpoints.js';
 import { classifyBondingCurve } from '../src/shared/bondingCurveState.js';
 import type { CurveSnapshotObserved, CurveTrackingEnded } from '../src/shared/curveTracking.js';
 
 const TRACKING_WINDOW_MS = 120_000;
-const RPC_TIMEOUT_MS = 10_000;
 const SHUTDOWN_GRACE_MS = 60_000;
 const MIN_LAUNCHES = 10;
 const MIN_SNAPSHOT_COVERAGE = 0.8;
@@ -54,7 +53,6 @@ const describe = (value: unknown): string =>
 const config = loadConfig();
 if (config.kind === 'err') fail(`config did not load: ${config.error.issues.join('; ')}`);
 const endpoints = heliusEndpoints(config.value.HELIUS_API_KEY);
-const rpc = createSolanaRpc(endpoints.http);
 const clock = createSystemClock();
 const restoredLogs: { gapMs?: number }[] = [];
 const logger = createLogger(
@@ -69,16 +67,14 @@ const logger = createLogger(
   },
 );
 
-const globalInfo = await rpc
-  .getAccountInfo(address(PUMP_GLOBAL_ADDRESS), { encoding: 'base64', commitment: 'confirmed' })
-  .send({ abortSignal: AbortSignal.timeout(RPC_TIMEOUT_MS) })
+const readAccounts = createFetchAccounts(endpoints.http);
+const globalData = await readAccounts([PUMP_GLOBAL_ADDRESS])
+  .then((accounts) => accounts.get(PUMP_GLOBAL_ADDRESS)?.dataBase64 ?? null)
   .catch((error: unknown) =>
-    fail(`rpc: ${redactApiKey(error instanceof Error ? error.message : String(error))}`),
+    fail(`rpc: ${error instanceof Error ? error.message : String(error)}`),
   );
-if (globalInfo.value === null) fail('Global account not found');
-const decodedGlobal = decodePumpGlobal(
-  new Uint8Array(Buffer.from(globalInfo.value.data[0], 'base64')),
-);
+if (globalData === null) fail('Global account not found');
+const decodedGlobal = decodePumpGlobal(new Uint8Array(Buffer.from(globalData, 'base64')));
 if (decodedGlobal.kind === 'err') fail(`Global did not decode: ${describe(decodedGlobal.error)}`);
 const checkedGlobal = checkLaunchConstants(decodedGlobal.value);
 if (checkedGlobal.kind === 'err')
@@ -113,25 +109,10 @@ const connectAndRemember: ConnectRpcSocket = (url) => {
   return socket;
 };
 
-const readCurveAccounts = async (
-  addresses: readonly string[],
-): Promise<Map<string, FetchedAccount>> => {
-  const response = await rpc
-    .getMultipleAccounts(addresses as Address[], { encoding: 'base64', commitment: 'confirmed' })
-    .send({ abortSignal: AbortSignal.timeout(RPC_TIMEOUT_MS) });
-  const result = new Map<string, FetchedAccount>();
-  addresses.forEach((curve, index) => {
-    const value = response.value[index];
-    const dataBase64 = value === null || value === undefined ? null : value.data[0];
-    result.set(curve, { slot: response.context.slot, dataBase64 });
-  });
-  return result;
-};
-
-// Only the tracker's own reads are recorded; the end-of-run check reads through readCurveAccounts.
+// Only the tracker's own reads are recorded; the end-of-run check calls readAccounts directly.
 const fetchAccounts: FetchCurveAccounts = async (addresses, source) => {
   const startedAtMs = elapsedMs();
-  const result = await readCurveAccounts(addresses);
+  const result = await readAccounts(addresses);
   for (const curve of addresses) {
     if (firstReadDone.has(curve)) continue;
     firstReadDone.add(curve);
@@ -242,7 +223,7 @@ const notifiedCurves = new Set(
 const readInBatches = async (curves: readonly string[]): Promise<Map<string, FetchedAccount>> => {
   const merged = new Map<string, FetchedAccount>();
   for (let i = 0; i < curves.length; i += 100) {
-    for (const [curve, account] of await readCurveAccounts(curves.slice(i, i + 100))) {
+    for (const [curve, account] of await readAccounts(curves.slice(i, i + 100))) {
       merged.set(curve, account);
     }
   }

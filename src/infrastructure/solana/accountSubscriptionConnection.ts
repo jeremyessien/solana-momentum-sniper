@@ -49,6 +49,8 @@ export type AccountSubscriptionConnectionConfig = {
   readonly url: string;
   readonly maxSubscriptions: number;
   readonly onEvent: (event: AccountSubscriptionEvent) => void;
+  readonly onDropped?: (at: Date) => void;
+  readonly onRestored?: (at: Date) => void;
   readonly connect?: ConnectRpcSocket;
 };
 
@@ -347,12 +349,16 @@ export const createAccountSubscriptionConnection = (
               { gapMs: openedAtMs - droppedAtMs, resubscribing: wanted.size },
               'rpc subscription connection restored',
             );
+            config.onRestored?.(clock.now());
             droppedAtMs = undefined;
           }
         });
       } catch (err) {
         if (signal.aborted) return;
-        droppedAtMs ??= clock.monotonicMs();
+        if (droppedAtMs === undefined) {
+          droppedAtMs = clock.monotonicMs();
+          config.onDropped?.(clock.now());
+        }
         if (openedAtMs !== undefined && clock.monotonicMs() - openedAtMs >= STABLE_CONNECTION_MS) {
           backoffMs = INITIAL_BACKOFF_MS;
         }
