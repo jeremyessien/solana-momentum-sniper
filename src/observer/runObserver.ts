@@ -250,6 +250,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         invariantViolations,
         refusedSubscriptions,
         gapWriteFailures,
+        failedUnsubscribes: subscriptions.failedUnsubscribes(),
       },
       'observer stats',
     );

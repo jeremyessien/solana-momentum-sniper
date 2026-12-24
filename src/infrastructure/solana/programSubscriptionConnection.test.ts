@@ -761,6 +761,120 @@ describe('watchdog', () => {
     await harness.stop();
   });
 
+  const answerHeartbeats = (harness: ReturnType<typeof setup>, index: number): void => {
+    for (const r of harness.socket(index).requests()) {
+      if (r.method === 'programUnsubscribe' && r.params[0] === -1) {
+        harness.socket(index).reply(r.id, { error: { message: 'Invalid params' } });
+      }
+    }
+  };
+
+  test('a subscribe unanswered for 60 seconds replaces a socket that still answers heartbeats', async () => {
+    const harness = setup();
+    await openWith(harness, BLOCK_A, BLOCK_B);
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_B).id, { result: 12 });
+    for (let elapsed = 0; elapsed < 55_000; elapsed += 5_000) {
+      harness.advance(5_000);
+      await harness.tickWatchdog();
+      answerHeartbeats(harness, 0);
+    }
+    harness.advance(4_999);
+    await harness.tickWatchdog();
+    await flush();
+    expect(harness.sockets).toHaveLength(1);
+
+    harness.advance(1);
+    await harness.tickWatchdog();
+    await flush();
+    expect(harness.sockets).toHaveLength(2);
+    harness.socket(1).emit({ type: 'open' });
+    await flush();
+    expect(harness.events.filter((e) => e.type === 'subscribe_failed')).toHaveLength(0);
+    expect(
+      harness
+        .socket(1)
+        .requests()
+        .map((r) => r.params[0]),
+    ).toEqual(['program-for-7', 'program-for-8']);
+    expect(harness.logLines.some((l) => l.includes('left a request unanswered for 60 s'))).toBe(
+      true,
+    );
+    await harness.stop();
+  });
+
+  test('an unsubscribe unanswered for 60 seconds replaces the socket too', async () => {
+    const harness = setup();
+    await openWith(harness, BLOCK_A);
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_A).id, { result: 11 });
+    harness.connection.unsubscribe(BLOCK_A);
+    for (let elapsed = 0; elapsed < 60_000; elapsed += 5_000) {
+      harness.advance(5_000);
+      await harness.tickWatchdog();
+      answerHeartbeats(harness, 0);
+    }
+    await flush();
+    expect(harness.sockets).toHaveLength(2);
+    await harness.stop();
+  });
+
+  test('a heartbeat answered 40 seconds late while notifications flow keeps the socket', async () => {
+    const harness = setup();
+    await openWith(harness, BLOCK_A);
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_A).id, { result: 11 });
+    harness.advance(30_000);
+    await harness.tickWatchdog();
+    for (let elapsed = 0; elapsed < 40_000; elapsed += 5_000) {
+      harness.advance(5_000);
+      harness.notify(0, 11, 9, { data: ['AQID', 'base64'] });
+      await harness.tickWatchdog();
+    }
+    answerHeartbeats(harness, 0);
+    await flush();
+    expect(harness.sockets).toHaveLength(1);
+    expect(harness.socket(0).closeCount()).toBe(0);
+    await harness.stop();
+  });
+
+  test('a socket that streams notifications but answers no heartbeat is replaced after 60 seconds', async () => {
+    const harness = setup();
+    await openWith(harness, BLOCK_A);
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_A).id, { result: 11 });
+    harness.advance(30_000);
+    await harness.tickWatchdog();
+    for (let elapsed = 0; elapsed < 55_000; elapsed += 5_000) {
+      harness.advance(5_000);
+      harness.notify(0, 11, 9, { data: ['AQID', 'base64'] });
+      await harness.tickWatchdog();
+    }
+    await flush();
+    expect(harness.sockets).toHaveLength(1);
+    harness.advance(5_000);
+    harness.notify(0, 11, 9, { data: ['AQID', 'base64'] });
+    await harness.tickWatchdog();
+    await flush();
+    expect(harness.sockets).toHaveLength(2);
+    await harness.stop();
+  });
+
+  test('a failed unsubscribe is counted and logged, a successful one is not', async () => {
+    const harness = setup();
+    await openWith(harness, BLOCK_A, BLOCK_B);
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_A).id, { result: 11 });
+    harness.socket(0).reply(harness.subscribeRequestFor(0, BLOCK_B).id, { result: 12 });
+    harness.connection.unsubscribe(BLOCK_A);
+    const first = harness.socket(0).requests().at(-1);
+    harness.connection.unsubscribe(BLOCK_B);
+    const second = harness.socket(0).requests().at(-1);
+    harness.socket(0).reply(first?.id ?? -1, { result: true });
+    harness.socket(0).reply(second?.id ?? -1, { error: { message: 'Invalid subscription id' } });
+
+    expect(harness.connection.failedUnsubscribes()).toBe(1);
+    expect(harness.logLines.filter((l) => l.includes('program unsubscribe failed'))).toHaveLength(
+      1,
+    );
+    await harness.stop();
+  });
+
   test('a dropped connection stops its own watchdog before the next one starts', async () => {
     const harness = setup();
     await openWith(harness);
