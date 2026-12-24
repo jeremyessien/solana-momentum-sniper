@@ -56,7 +56,7 @@ describe('openDatabase', () => {
 
     const upgraded = openDatabase({ path, logger });
 
-    expect(upgraded.pragma('user_version', { simple: true })).toBe(3n);
+    expect(upgraded.pragma('user_version', { simple: true })).toBe(4n);
     expect(upgraded.prepare('SELECT count(*) AS n FROM lifecycle_events').get()).toEqual({ n: 1n });
     expect(upgraded.prepare('SELECT count(*) AS n FROM curve_snapshots').get()).toEqual({ n: 0n });
     upgraded.close();
@@ -89,7 +89,7 @@ describe('openDatabase', () => {
 
     const upgraded = openDatabase({ path, logger });
 
-    expect(upgraded.pragma('user_version', { simple: true })).toBe(3n);
+    expect(upgraded.pragma('user_version', { simple: true })).toBe(4n);
     expect(upgraded.pragma('foreign_keys', { simple: true })).toBe(1n);
     expect(
       upgraded

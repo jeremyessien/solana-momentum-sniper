@@ -410,6 +410,11 @@ describe('a normal run', () => {
       '"reason":"too many filters"',
     );
     expect(h.notified[0]).toMatch(/^🚨 Helius refused \d+ more creation block subscriptions/);
+    const refused = h.rows(
+      "SELECT count(*) AS n, count(confirmed_at_ms) AS confirmed FROM block_gaps WHERE reason = 'refused'",
+    );
+    expect(refused).toEqual([{ n: expect.any(BigInt), confirmed: 0n }]);
+    expect((refused[0] as { n: bigint }).n).toBeGreaterThan(0n);
   });
 });
 
@@ -438,6 +443,19 @@ describe('feed gaps', () => {
       h.rows("SELECT slot, real_token_reserves FROM curve_snapshots WHERE source = 'backfill'"),
     ).toEqual([{ slot: CREATED + 300n, real_token_reserves: 7n }]);
     expect(h.readAddresses().filter((a) => a === curveA.curveAddress)).toHaveLength(1);
+    // After the reopen, every watched block waited until its subscription was confirmed again.
+    // The first connect has nothing to resubscribe: blocks are only wanted once the slot is read.
+    expect(
+      h.rows(
+        `SELECT reason, opened_at_ms, count(*) AS blocks, count(confirmed_at_ms) AS confirmed
+           FROM block_gaps GROUP BY reason, opened_at_ms`,
+      ),
+    ).toEqual([
+      { reason: 'resubscribing', opened_at_ms: BigInt(T0 + 6_000), blocks: 35n, confirmed: 35n },
+    ]);
+    expect(h.rows('SELECT count(*) AS open FROM block_gaps WHERE confirmed_at_ms IS NULL')).toEqual(
+      [{ open: 0n }],
+    );
   });
 
   test('a feed down for 2 minutes raises an alarm through notify, and the all-clear follows', async () => {

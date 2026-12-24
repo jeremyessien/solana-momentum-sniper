@@ -148,12 +148,15 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         });
         return;
       case 'subscribed':
+        store.recordBlockConfirmed(event.key, clock.now());
         tracker.handleBlockSubscribed(event.key);
         return;
       case 'resubscribed':
+        store.recordBlocksWaiting(event.keys, 'resubscribing', clock.now());
         return;
       case 'subscribe_failed':
         refusedSubscriptions += 1;
+        store.recordBlocksWaiting([event.key], 'refused', clock.now());
         logger.warn(
           { block: event.key.toString(), reason: event.reason },
           'creation block subscription refused',
