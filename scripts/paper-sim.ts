@@ -1,7 +1,7 @@
 // Replays every coin found at its creation slot through the fixed rule grid and prints how each
 // setting would have done (docs/paper-sim-design-note.md).
 //
-//   pnpm paper-sim <database path>                      choose and judge, print only
+//   pnpm paper-sim <database path>                      the choosing part and whether it's ready
 //   pnpm paper-sim <database path> --freeze <file>      judge once and write the verdict to file
 //   pnpm paper-sim <database path> --forward <file>     run the frozen settings on later coins
 //
@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { TRACKING_WINDOW_MS } from '../src/curveTracker/curveTracker.js';
+import { VALIDATED_LAUNCH_CONSTANTS } from '../src/curveTracker/decodePumpGlobal.js';
 import {
   createCoinReader,
   listTradableCoins,
@@ -27,6 +28,7 @@ import {
   fingerprintSources,
   MIN_JUDGED_TRADES,
   parseJudgement,
+  recordedMs,
   serializeJudgement,
 } from '../src/paperSim/forwardCheck.js';
 import {
@@ -70,15 +72,26 @@ const refuse = (reason: string): never => {
   process.exit(1);
 };
 
-// Everything that decides which coins are traded and how they are priced. A forward check of
-// different code would not be a check of what was judged.
+// Everything that decides which coins are traded and how they are priced: the simulator, this
+// script, and the two values it takes from the tracker. A forward check of different code would
+// not be a check of what was judged.
 const simulatorFingerprint = (): string => {
   const dir = fileURLToPath(new URL('../src/paperSim/', import.meta.url));
-  return fingerprintSources(
-    readdirSync(dir)
+  const script = fileURLToPath(import.meta.url);
+  return fingerprintSources([
+    ...readdirSync(dir)
       .filter((name) => name.endsWith('.ts') && !name.endsWith('.test.ts'))
-      .map((name) => ({ name, content: readFileSync(join(dir, name), 'utf8') })),
-  );
+      .map((name) => ({
+        name: `src/paperSim/${name}`,
+        content: readFileSync(join(dir, name), 'utf8'),
+      })),
+    { name: 'scripts/paper-sim.ts', content: readFileSync(script, 'utf8') },
+    { name: 'TRACKING_WINDOW_MS', content: String(TRACKING_WINDOW_MS) },
+    {
+      name: 'initialRealTokenReserves',
+      content: String(VALIDATED_LAUNCH_CONSTANTS.initialRealTokenReserves),
+    },
+  ]);
 };
 
 type Costs = {
@@ -96,6 +109,7 @@ if (mode === 'forward') {
   } catch (error) {
     refuse(`could not read ${lockPath}: ${(error as Error).message}`);
   }
+  console.log(`Read ${lockPath}, SHA-256 ${createHash('sha256').update(text).digest('hex')}`);
   const parsed = parseJudgement(text);
   if (parsed.kind === 'err') refuse(`${lockPath} is not a frozen judgement: ${parsed.error}`);
   else frozen = parsed.value;
@@ -142,6 +156,7 @@ const settingsByLatency = new Map<number, ReplaySettings>(
 const detectedAtMs: number[] = [];
 const unreadable = { no_snapshots: 0, unknown_launch: 0 };
 let snapshots = 0;
+let judgedCoinsSeen = 0;
 const started = performance.now();
 for (const launchId of coins.launchIds) {
   const history = readCoin(launchId);
@@ -150,7 +165,10 @@ for (const launchId of coins.launchIds) {
     continue;
   }
   // Coins the judgement saw are not part of the forward check.
-  if (frozen !== undefined && history.value.detectedAtMs <= frozen.cutoffMs) continue;
+  if (frozen !== undefined && history.value.detectedAtMs <= frozen.cutoffMs) {
+    judgedCoinsSeen++;
+    continue;
+  }
   detectedAtMs.push(history.value.detectedAtMs);
   snapshots += history.value.snapshots.length;
   for (const [i, run] of runs.entries()) {
@@ -175,6 +193,12 @@ const lost = db
   .safeIntegers(true)
   .get(firstDetectedMs) as { dropped: bigint; refused: bigint };
 db.close();
+if (frozen !== undefined && judgedCoinsSeen !== frozen.judgedCoins) {
+  refuse(
+    `this database has ${judgedCoinsSeen} tradable coins up to the cutoff, but the judgement ` +
+      `replayed ${frozen.judgedCoins}, so it is not the data that was judged`,
+  );
+}
 
 const hours = (ms: number) => (ms / 3_600_000).toFixed(1);
 const when = (ms: number) => new Date(ms).toISOString().replace(/\.\d+Z$/, 'Z');
@@ -186,6 +210,14 @@ console.log(
     `${coins.excluded.notStandard} not standard, ${coins.excluded.windowNotOver} still in their window, ` +
     `${unreadable.no_snapshots} without snapshots`,
 );
+const splitMs = splitTimeMs(detectedAtMs, CHOOSE_FRACTION);
+if (frozen === undefined) {
+  console.log(
+    `Detected over ${hours(spanMs)} h; choosing on the first ${CHOOSE_FRACTION * 100}% ` +
+      `(${detectedAtMs.filter((t) => t < splitMs).length} coins), judging on the rest ` +
+      `(${detectedAtMs.filter((t) => t >= splitMs).length} coins)`,
+  );
+}
 console.log(
   `Data holes: ${holes.length} shared, ${[...blockHoles.values()].reduce((n, h) => n + h.length, 0)} in single blocks; snapshots the observer dropped or refused since the first coin: ` +
     `${lost.dropped} and ${lost.refused} (a running session's counts are only written when it ends)`,
@@ -206,19 +238,15 @@ const byLatencyFor = (label: string, keep: (t: SimulatedTrade) => boolean) =>
     ),
   );
 
-const printByLatency = (byLatency: ReadonlyMap<number, TradeSummary>, indent: string): string[] =>
-  [...byLatency].map(([latencyMs, summary]) => {
-    const line = `${indent}${latencyMs} ms: ${formatSummary(summary)}`;
-    console.log(line);
-    return line.trim();
-  });
+const latencyLines = (byLatency: ReadonlyMap<number, TradeSummary>): string[] =>
+  [...byLatency].map(([latencyMs, summary]) => `${latencyMs} ms: ${formatSummary(summary)}`);
 
-const printCostCheck = (byLatency: ReadonlyMap<number, TradeSummary>, indent: string): boolean => {
+const costLine = (byLatency: ReadonlyMap<number, TradeSummary>) => {
   const check = checkClearsCosts(byLatency, headlineMs, slowMs);
-  console.log(
-    `${indent}${check.clears ? 'clears costs' : `does not clear costs: ${check.failures.join('; ')}`}`,
-  );
-  return check.clears;
+  return {
+    clears: check.clears,
+    line: check.clears ? 'clears costs' : `does not clear costs: ${check.failures.join('; ')}`,
+  };
 };
 
 if (frozen !== undefined) {
@@ -252,8 +280,12 @@ if (frozen !== undefined) {
     process.exit(0);
   }
 
+  const periodCoins = detectedAtMs.filter((t) => t <= period.endMs).length;
+  const periodMs = period.endMs - f.cutoffMs;
   console.log(
-    `\nForward check over ${period.days} days, coins detected after the cutoff up to ${when(period.endMs)}:`,
+    `\nForward check over ${period.days} days, ${periodCoins} coins detected after the cutoff up to ` +
+      `${when(period.endMs)}; the observer was recording for ${hours(recordedMs(f.cutoffMs, period.endMs, holes))} ` +
+      `of its ${hours(periodMs)} h:`,
   );
   const inPeriod = (t: SimulatedTrade) => t.detectedAtMs <= period.endMs;
   const passed: string[] = [];
@@ -262,8 +294,10 @@ if (frozen !== undefined) {
       `  ${setting.family}: ${setting.label} (${setting.clearedCosts ? 'cleared costs when judged' : 'did not clear costs when judged'})`,
     );
     const byLatency = byLatencyFor(setting.label, inPeriod);
-    printByLatency(byLatency, '    ');
-    if (printCostCheck(byLatency, '    ') && setting.clearedCosts) passed.push(setting.label);
+    for (const line of latencyLines(byLatency)) console.log(`    ${line}`);
+    const cost = costLine(byLatency);
+    console.log(`    ${cost.line}`);
+    if (cost.clears && setting.clearedCosts) passed.push(setting.label);
   }
   console.log(
     passed.length === 0
@@ -272,13 +306,6 @@ if (frozen !== undefined) {
   );
   process.exit(0);
 }
-
-const splitMs = splitTimeMs(detectedAtMs, CHOOSE_FRACTION);
-console.log(
-  `Detected over ${hours(spanMs)} h; choosing on the first ${CHOOSE_FRACTION * 100}% ` +
-    `(${detectedAtMs.filter((t) => t < splitMs).length} coins), judging on the rest ` +
-    `(${detectedAtMs.filter((t) => t >= splitMs).length} coins)`,
-);
 
 const summarize = (runIndex: number, judging: boolean): TradeSummary =>
   summaryOf((tradesByRun[runIndex] ?? []).filter((t) => t.detectedAtMs >= splitMs === judging));
@@ -305,18 +332,20 @@ for (const family of ['blind', 'progress', 'speed'] as const) {
   else best.set(family, chosen.index);
 }
 
-console.log('\nJudging part, the chosen setting of each family at every latency:');
-let judgedEnough = true;
-const judgedLines: string[] = [];
-const frozenSettings: FrozenSetting[] = [];
-for (const [family, index] of best) {
+// The judging part is worked out here but shown only once it is frozen, so a verdict can't be
+// looked at first and then frozen on a day it looks good.
+const judging = [...best].map(([family, index]) => {
   const label = runs[index]?.setting.label as string;
-  console.log(`  ${family}: ${label}`);
   const byLatency = byLatencyFor(label, (t) => t.detectedAtMs >= splitMs);
-  if ((byLatency.get(headlineMs)?.trades ?? 0) < MIN_JUDGED_TRADES) judgedEnough = false;
-  for (const line of printByLatency(byLatency, '    ')) judgedLines.push(`${label}, ${line}`);
-  frozenSettings.push({ family, label, clearedCosts: printCostCheck(byLatency, '    ') });
-}
+  return {
+    family,
+    label,
+    trades: byLatency.get(headlineMs)?.trades ?? 0,
+    lines: latencyLines(byLatency),
+    cost: costLine(byLatency),
+  };
+});
+const judgedEnough = judging.every((j) => j.trades >= MIN_JUDGED_TRADES);
 
 const enoughDays = spanMs >= MIN_DAYS * 86_400_000;
 const ready = enoughDays && judgedEnough && best.size === 3;
@@ -326,18 +355,26 @@ console.log(
     `at least ${MIN_JUDGED_TRADES} judging trades per chosen setting: ${judgedEnough && best.size === 3 ? 'yes' : 'no'})`,
 );
 
-if (mode === 'freeze') {
+if (mode === 'judge') {
+  console.log('The judging part is shown only by --freeze, once, after its verdict is written.');
+} else {
   if (!ready) refuse('not ready to judge, so there is nothing to freeze yet');
+  const frozenSettings: FrozenSetting[] = judging.map((j) => ({
+    family: j.family,
+    label: j.label,
+    clearedCosts: j.cost.clears,
+  }));
   const content = serializeJudgement({
     frozenAtMs: Date.now(),
     cutoffMs: lastDetectedMs,
+    judgedCoins: detectedAtMs.length,
     codeFingerprint: simulatorFingerprint(),
     ...costs,
     latenciesMs: latencies,
     headlineLatencyMs: headlineMs,
     slowLatencyMs: slowMs,
     settings: frozenSettings,
-    judged: judgedLines,
+    judged: judging.flatMap((j) => j.lines.map((line) => `${j.label}, ${line}`)),
   });
   // wx never replaces a file: a judgement is made once.
   try {
@@ -352,4 +389,10 @@ if (mode === 'freeze') {
   console.log(
     `\nFrozen to ${lockPath}, SHA-256 ${createHash('sha256').update(content).digest('hex')}`,
   );
+  console.log('\nJudging part, the chosen setting of each family at every latency:');
+  for (const j of judging) {
+    console.log(`  ${j.family}: ${j.label}`);
+    for (const line of j.lines) console.log(`    ${line}`);
+    console.log(`    ${j.cost.line}`);
+  }
 }

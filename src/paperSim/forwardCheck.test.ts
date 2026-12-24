@@ -7,6 +7,7 @@ import {
   fingerprintSources,
   MIN_JUDGED_TRADES,
   parseJudgement,
+  recordedMs,
   serializeJudgement,
 } from './forwardCheck.js';
 import type { TradeSummary } from './report.js';
@@ -136,6 +137,29 @@ describe('findForwardPeriod', () => {
   });
 });
 
+describe('recordedMs', () => {
+  test('time outside every hole counts, and overlapping holes are not taken out twice', () => {
+    const holes = [
+      { fromMs: 10, toMs: 30 },
+      { fromMs: 20, toMs: 40 },
+      { fromMs: 25, toMs: 35 },
+      { fromMs: 90, toMs: 200 },
+      { fromMs: -50, toMs: 5 },
+    ];
+
+    expect(recordedMs(0, 100, holes)).toBe(100 - 30 - 10 - 5);
+  });
+
+  test('holes outside the period, or empty, change nothing', () => {
+    expect(
+      recordedMs(0, 100, [
+        { fromMs: 100, toMs: 150 },
+        { fromMs: 50, toMs: 50 },
+      ]),
+    ).toBe(100);
+  });
+});
+
 describe('fingerprintSources', () => {
   const files = [
     { name: 'a.ts', content: 'one' },
@@ -170,7 +194,12 @@ describe('fingerprintSources', () => {
 
 type Raw = Record<
   | 'version'
+  | 'frozenAtMs'
   | 'cutoffMs'
+  | 'judgedCoins'
+  | 'txFeeLamports'
+  | 'latenciesMs'
+  | 'slowLatencyMs'
   | 'codeFingerprint'
   | 'sizeLamports'
   | 'fees'
@@ -184,6 +213,7 @@ describe('serializeJudgement and parseJudgement', () => {
   const frozen: FrozenJudgement = {
     frozenAtMs: 1_798_400_000_000,
     cutoffMs: 1_798_390_000_000,
+    judgedCoins: 4_886,
     codeFingerprint: 'a'.repeat(64),
     sizeLamports: 100_000_000n,
     txFeeLamports: 150_000n,
@@ -232,5 +262,23 @@ describe('serializeJudgement and parseJudgement', () => {
       edited((r) => (r.settings = [{ family: 'momentum', label: 'x', clearedCosts: true }])),
     ).toBe('a setting is not { family, label, clearedCosts }');
     expect(edited((r) => (r.judged = [1]))).toBe('judged is not a list of lines');
+    expect(edited((r) => (r.frozenAtMs = -1))).toBe('frozenAtMs or cutoffMs is not a time');
+    expect(edited((r) => (r.judgedCoins = 0))).toBe('judgedCoins is not a count of coins');
+    expect(edited((r) => delete r.judgedCoins)).toBe('judgedCoins is not a count of coins');
+    expect(edited((r) => (r.txFeeLamports = '1.5'))).toBe(
+      'a size, fee or rate is not a whole number of lamports or basis points',
+    );
+    expect(edited((r) => (r.latenciesMs = []))).toBe('latenciesMs is not a list of times');
+    expect(edited((r) => (r.latenciesMs = [900, '1800']))).toBe(
+      'latenciesMs is not a list of times',
+    );
+    expect(edited((r) => (r.slowLatencyMs = 2_000))).toBe(
+      'the headline or slow latency is not one of latenciesMs',
+    );
+    expect(
+      edited(
+        (r) => (r.settings = [{ family: 'blind', label: 'blind hold 30s', clearedCosts: 'yes' }]),
+      ),
+    ).toBe('a setting is not { family, label, clearedCosts }');
   });
 });

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { err, ok, type Result } from '../shared/result.js';
+import type { TimeInterval } from './coinHistory.js';
 import type { CurveFees } from './curveQuote.js';
 import { formatSol, type TradeSummary } from './report.js';
 import type { RuleFamily } from './rules.js';
@@ -61,6 +62,26 @@ export const findForwardPeriod = (
   }
 };
 
+// Time in (fromMs, toMs] not covered by any hole. Holes can overlap, so they are merged first.
+export const recordedMs = (
+  fromMs: number,
+  toMs: number,
+  holes: readonly TimeInterval[],
+): number => {
+  const clipped = holes
+    .map((h) => ({ fromMs: Math.max(h.fromMs, fromMs), toMs: Math.min(h.toMs, toMs) }))
+    .filter((h) => h.toMs > h.fromMs)
+    .sort((a, b) => a.fromMs - b.fromMs);
+  let covered = 0;
+  let reachedMs = fromMs;
+  for (const hole of clipped) {
+    const start = Math.max(hole.fromMs, reachedMs);
+    if (hole.toMs > start) covered += hole.toMs - start;
+    reachedMs = Math.max(reachedMs, hole.toMs);
+  }
+  return Math.max(0, toMs - fromMs - covered);
+};
+
 export const fingerprintSources = (
   files: readonly { readonly name: string; readonly content: string }[],
 ): string => {
@@ -80,6 +101,7 @@ export type FrozenSetting = {
 export type FrozenJudgement = {
   readonly frozenAtMs: number;
   readonly cutoffMs: number;
+  readonly judgedCoins: number;
   readonly codeFingerprint: string;
   readonly sizeLamports: bigint;
   readonly txFeeLamports: bigint;
@@ -135,6 +157,7 @@ export const parseJudgement = (text: string): Result<FrozenJudgement, string> =>
       | 'version'
       | 'frozenAtMs'
       | 'cutoffMs'
+      | 'judgedCoins'
       | 'codeFingerprint'
       | 'sizeLamports'
       | 'txFeeLamports'
@@ -152,6 +175,8 @@ export const parseJudgement = (text: string): Result<FrozenJudgement, string> =>
   const { frozenAtMs, cutoffMs, codeFingerprint, latenciesMs, headlineLatencyMs, slowLatencyMs } =
     raw;
   if (!isTime(frozenAtMs) || !isTime(cutoffMs)) return err('frozenAtMs or cutoffMs is not a time');
+  const { judgedCoins } = raw;
+  if (!isTime(judgedCoins) || judgedCoins === 0) return err('judgedCoins is not a count of coins');
   if (typeof codeFingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(codeFingerprint)) {
     return err('codeFingerprint is not a SHA-256');
   }
@@ -200,6 +225,7 @@ export const parseJudgement = (text: string): Result<FrozenJudgement, string> =>
   return ok({
     frozenAtMs,
     cutoffMs,
+    judgedCoins,
     codeFingerprint,
     sizeLamports,
     txFeeLamports,
