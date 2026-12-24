@@ -65,6 +65,7 @@ export const createAlertOutbox = (config: AlertOutboxConfig): AlertOutbox => {
     }
   };
 
+  let started = false;
   return {
     notify: (text) => {
       queue.push({ text, raisedAtMs: clock.monotonicMs() });
@@ -75,6 +76,8 @@ export const createAlertOutbox = (config: AlertOutboxConfig): AlertOutbox => {
       wake?.();
     },
     start: async (signal) => {
+      if (started) throw new Error('alert outbox already started');
+      started = true;
       while (!signal.aborted) {
         const head = queue[0];
         if (head === undefined) {

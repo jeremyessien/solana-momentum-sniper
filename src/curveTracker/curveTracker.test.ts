@@ -120,6 +120,19 @@ const setup = (options: { fetchAccounts?: FetchCurveAccounts; throwOn?: string }
   };
 };
 
+describe('starting', () => {
+  test('a second start is refused, and the first keeps tracking', async () => {
+    const h = setup();
+    await expect(h.tracker.start(new AbortController().signal)).rejects.toThrow(
+      'curve tracker already started',
+    );
+    h.tracker.handleNotification({ curveAddress: CURVE_A, slot: CREATED, dataBase64: slice() });
+    expect(h.events.map((e) => e.type)).toEqual(['launch', 'snapshot']);
+    await h.stop();
+    expect(h.of('ended').map((e) => e.ended.reason)).toEqual(['stopped']);
+  });
+});
+
 describe('detecting launches', () => {
   test('a curve seen in its creation slot is a launch detected at creation, with its first snapshot', async () => {
     const h = setup();

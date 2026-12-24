@@ -78,6 +78,19 @@ const range = (from: bigint, to: bigint): bigint[] => {
 };
 
 describe('creation block watcher', () => {
+  test('a second start is refused, and the first keeps running', async () => {
+    const h = setup(async () => SLOT);
+    await expect(h.watcher.start(new AbortController().signal)).rejects.toThrow(
+      'creation block watcher already started',
+    );
+    await h.flush();
+    expect(h.watcher.stats().slotReads).toBe(1);
+
+    await h.tick(SLOT_QUIET_MS);
+    expect(h.watcher.stats().slotReads).toBe(2);
+    await h.stop();
+  });
+
   test('on start it reads the slot once and subscribes the blocks around it', async () => {
     let reads = 0;
     const h = setup(async () => {

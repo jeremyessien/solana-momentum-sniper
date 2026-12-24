@@ -262,6 +262,7 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
     logger.warn({ curveAddress: snapshot.curveAddress, reason }, 'snapshot refused');
   };
 
+  let flushing = false;
   return {
     startSession: () => {
       if (sessionId !== undefined) throw new Error('curve store: session already started');
@@ -327,6 +328,8 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
     },
     flush,
     start: async (signal) => {
+      if (flushing) throw new Error('curve store already started');
+      flushing = true;
       while (!signal.aborted) {
         try {
           await clock.sleep(FLUSH_INTERVAL_MS, { signal });

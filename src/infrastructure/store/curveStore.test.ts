@@ -458,6 +458,22 @@ describe('snapshots', () => {
     expect(h.count('curve_snapshots')).toBe(2n);
   });
 
+  test('a second start is refused, and the first keeps writing', async () => {
+    const h = started();
+    const f = h.tracked('standard_traded');
+    const controller = new AbortController();
+    const running = h.store.start(controller.signal);
+    await expect(h.store.start(new AbortController().signal)).rejects.toThrow(
+      'curve store already started',
+    );
+
+    h.store.recordSnapshot(snapshotOf(f, 1n));
+    await h.tick();
+    expect(h.count('curve_snapshots')).toBe(1n);
+    controller.abort();
+    await running;
+  });
+
   test('a failed write is kept and retried on the next flush', () => {
     const h = started();
     failInserts(h.db);
