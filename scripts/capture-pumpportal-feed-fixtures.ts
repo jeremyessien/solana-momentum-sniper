@@ -1,15 +1,10 @@
 import { renameSync, writeFileSync } from 'node:fs';
-import {
-  type Address,
-  address,
-  createSolanaRpc,
-  getAddressEncoder,
-  getProgramDerivedAddress,
-} from '@solana/kit';
+import { address, createSolanaRpc } from '@solana/kit';
+import { curveAddressOf } from '../src/curveTracker/curveAddress.js';
 import { decodeBondingCurve } from '../src/curveTracker/decodeBondingCurve.js';
 import { loadConfig } from '../src/infrastructure/config/configLoader.js';
+import { heliusEndpoints } from '../src/infrastructure/solana/heliusEndpoints.js';
 
-const PUMP_PROGRAM = address('6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P');
 const OUTPUT = 'tests/fixtures/pumpportal-feed-samples.json';
 const CAPTURE_TIMEOUT_MS = 45 * 60_000;
 
@@ -35,21 +30,10 @@ if (configResult.kind === 'err') {
   console.error('config load failed:', configResult.error.issues);
   process.exit(1);
 }
-const rpc = createSolanaRpc(
-  `https://mainnet.helius-rpc.com/?api-key=${configResult.value.HELIUS_API_KEY}`,
-);
-const addressEncoder = getAddressEncoder();
-
-const curveAddressOf = async (mint: string): Promise<Address> => {
-  const [pda] = await getProgramDerivedAddress({
-    programAddress: PUMP_PROGRAM,
-    seeds: [new TextEncoder().encode('bonding-curve'), addressEncoder.encode(address(mint))],
-  });
-  return pda;
-};
+const rpc = createSolanaRpc(heliusEndpoints(configResult.value.HELIUS_API_KEY).http);
 
 const curveReferenceOf = async (mint: string): Promise<Record<string, string | boolean | null>> => {
-  const curve = await curveAddressOf(mint);
+  const curve = address(await curveAddressOf(mint));
   const info = await rpc
     .getAccountInfo(curve, { encoding: 'base64', commitment: 'confirmed' })
     .send();

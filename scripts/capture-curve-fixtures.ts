@@ -1,13 +1,9 @@
 import { renameSync, writeFileSync } from 'node:fs';
-import {
-  type Address,
-  address,
-  createSolanaRpc,
-  getAddressEncoder,
-  getProgramDerivedAddress,
-} from '@solana/kit';
+import { type Address, address, createSolanaRpc } from '@solana/kit';
+import { curveAddressOf } from '../src/curveTracker/curveAddress.js';
 import { decodeBondingCurve } from '../src/curveTracker/decodeBondingCurve.js';
 import { loadConfig } from '../src/infrastructure/config/configLoader.js';
+import { heliusEndpoints } from '../src/infrastructure/solana/heliusEndpoints.js';
 import type { BondingCurveClass, BondingCurveState } from '../src/shared/bondingCurveState.js';
 import {
   classifyBondingCurve,
@@ -15,7 +11,6 @@ import {
   WRAPPED_SOL_MINT,
 } from '../src/shared/bondingCurveState.js';
 
-const PUMP_PROGRAM = address('6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P');
 const OUTPUT = 'tests/fixtures/bonding-curve-accounts.json';
 const MIGRATED_MAYHEM_MINT = 'HpMd6pXimu8ZrxpesKPke1C7TZ84HhVcdgoJYJmaqB9n';
 const MIGRATED_NON_SOL_MINT = '61Z4WpkM3Avf1txxkoMrR9qgxTXQ1MHuQtQWbCzXCUTX';
@@ -62,21 +57,10 @@ if (configResult.kind === 'err') {
   console.error('config load failed:', configResult.error.issues);
   process.exit(1);
 }
-const rpc = createSolanaRpc(
-  `https://mainnet.helius-rpc.com/?api-key=${configResult.value.HELIUS_API_KEY}`,
-);
-const addressEncoder = getAddressEncoder();
-
-const curveAddressOf = async (mint: string): Promise<Address> => {
-  const [pda] = await getProgramDerivedAddress({
-    programAddress: PUMP_PROGRAM,
-    seeds: [new TextEncoder().encode('bonding-curve'), addressEncoder.encode(address(mint))],
-  });
-  return pda;
-};
+const rpc = createSolanaRpc(heliusEndpoints(configResult.value.HELIUS_API_KEY).http);
 
 const readCurve = async (mint: string): Promise<CurveRead> => {
-  const curve = await curveAddressOf(mint);
+  const curve = address(await curveAddressOf(mint));
   const info = await rpc
     .getAccountInfo(curve, { encoding: 'base64', commitment: 'confirmed' })
     .send();
