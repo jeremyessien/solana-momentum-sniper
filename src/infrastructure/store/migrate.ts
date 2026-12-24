@@ -17,7 +17,8 @@ export type MigrationApplyError =
       readonly maxFileVersion: number;
     }
   | { readonly kind: 'duplicate'; readonly version: number }
-  | { readonly kind: 'malformed-filename'; readonly filename: string };
+  | { readonly kind: 'malformed-filename'; readonly filename: string }
+  | { readonly kind: 'foreign-key'; readonly version: number; readonly violations: number };
 
 export class MigrationError extends Error {
   constructor(readonly detail: MigrationApplyError) {
@@ -27,6 +28,7 @@ export class MigrationError extends Error {
 }
 
 const FILENAME_PATTERN = /^(\d{4})_([a-z0-9_]+)\.sql$/;
+const FOREIGN_KEYS_OFF = '-- migrate: foreign_keys=off\n';
 
 export const parseMigrations = (filenames: readonly string[]): readonly ParsedMigration[] => {
   const parsed: ParsedMigration[] = [];
@@ -103,11 +105,31 @@ export const applyMigrations = (deps: {
 
   for (const migration of pending) {
     const sql = readFileSync(join(deps.migrationsDir, migration.filename), 'utf8');
-    const tx = deps.db.transaction(() => {
-      deps.db.exec(sql);
-      deps.db.exec(`PRAGMA user_version = ${migration.version}`);
-    });
-    tx();
+    // SQLite ignores the foreign_keys pragma inside a transaction, so a migration that rebuilds a
+    // referenced table asks for it to be off around the transaction and is checked before commit.
+    const foreignKeysOff = sql.startsWith(FOREIGN_KEYS_OFF);
+    const foreignKeysWere = deps.db.pragma('foreign_keys', { simple: true });
+    if (foreignKeysOff) deps.db.pragma('foreign_keys = OFF');
+    try {
+      const tx = deps.db.transaction(() => {
+        deps.db.exec(sql);
+        if (foreignKeysOff) {
+          const broken = deps.db.prepare('PRAGMA foreign_key_check').all();
+          if (broken.length > 0) {
+            throw new MigrationError({
+              kind: 'foreign-key',
+              version: migration.version,
+              violations: broken.length,
+            });
+          }
+        }
+        deps.db.exec(`PRAGMA user_version = ${migration.version}`);
+      });
+      tx();
+    } finally {
+      if (foreignKeysOff)
+        deps.db.pragma(`foreign_keys = ${Number(foreignKeysWere) === 1 ? 'ON' : 'OFF'}`);
+    }
     deps.logger.info({ version: migration.version, name: migration.name }, 'migration applied');
   }
 };
@@ -122,5 +144,7 @@ const formatDetail = (d: MigrationApplyError): string => {
       return `duplicate migration version ${d.version}`;
     case 'malformed-filename':
       return `malformed migration filename: ${d.filename}`;
+    case 'foreign-key':
+      return `migration ${d.version} left ${d.violations} broken foreign key(s)`;
   }
 };
