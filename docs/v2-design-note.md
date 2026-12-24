@@ -144,7 +144,7 @@ What each new piece needs, and nothing more:
 
 ## Curve arithmetic (exact, integer only)
 
-**Launch constants.** Read once at startup from the Pump.fun Global account (`4wTV1YmiEkRvAtNtsSGPtUrqRYQMe5SKy2uB4Jjaxnjf`), not hard-coded:
+**Launch constants.** These live in the Pump.fun Global account (`4wTV1YmiEkRvAtNtsSGPtUrqRYQMe5SKy2uB4Jjaxnjf`). The plan is to read them once at startup instead of trusting a hard-coded copy. For now the decoder holds the validated values, and `pnpm capture:pump-global-fixture` checks them against the live account:
 
 | Constant | Expected value |
 |---|---|
@@ -153,13 +153,13 @@ What each new piece needs, and nothing more:
 | Initial virtual SOL reserves | 30 SOL |
 | Token total supply | 1,000,000,000.000000 tokens |
 
-Startup fails loudly if any of the four differs from what the decoder was validated against (issue #44).
+Once the composition root is wired up, startup will fail loudly if any of the four differs from what the decoder was validated against. `checkLaunchConstants` from #44 does the comparison; nothing calls it at startup yet.
 
 **Formulas** (all in `bigint`):
 
 - **Progress** in basis points = `(initialReal − realTokenReserves) × 10000 / initialReal`, rounded down. *Amended by #44:* it is exact for **every** class. Create transactions show that standard, Mayhem and non-SOL-quoted coins all launch with 793.1M real tokens; Mayhem's extra 1B supply is minted to the Mayhem vault (`BwWK17cb…`), not the curve. *Corrected after #45's live run:* on Mayhem coins progress **can go below zero**. In one 5-minute run, 31 of the 50 Mayhem coins had real reserves above 793.1M, one reaching 1,188.3M (−4,984 bps); no standard or non-SOL coin did. Three of those coins were traced on-chain (FnxCiNm4, cZMw9Cp, F7my9MU). After creation, the vault was moved only by wallet `Gygj9QQb…` (99, 12 and 74 transactions), and each curve's token balance minus the 206.9M reserved for migration matched the snapshot's real reserves to the whole token. So that wallet, presumably Pump.fun's Mayhem agent, sells vault tokens into the curve. Progress for Mayhem is therefore signed and floored, bounded by launch plus the 1B vault (−12,609 bps); for standard and non-SOL coins, reserves above launch remain an error, since nobody can sell in tokens they never bought out. Mayhem was 47 of 63 and 50 of 65 launches in two runs (about 75%). Whether the agent trades every Mayhem coin is not yet measured (it did on all three traced), and the paper trader must allow for a protocol-run trader on the other side. Analysis still keeps the classes separate. What stays restricted is the SOL side (price, SOL raised): on Mayhem coins, `virtualQuoteReserves − realQuoteReserves` starts at 30 SOL but was observed to drift from it after trading.
 - **Price** is a rational pair `(virtualQuoteReserves, virtualTokenReserves)`. It is never a float in arithmetic; conversion happens only for display.
-- **Per-snapshot data-quality invariant**: `virtualTokenReserves − realTokenReserves == initialVirtual − initialReal` (279.9M). A curve that is complete with all four reserves zero is `migrated`, which is what migration leaves behind. Any other mismatch marks the coin `decode_suspect` and raises an alarm. The invariant cannot see a constants change that keeps the 279.9M gap, nor one to the SOL side alone. The startup check catches such a change only at the next restart. A first-snapshot check in the curve tracker (#45) closes the gap while running.
+- **Per-snapshot data-quality invariant**: `virtualTokenReserves − realTokenReserves == initialVirtual − initialReal` (279.9M). A curve that is complete with all four reserves zero is `migrated`, which is what migration leaves behind. Any other mismatch comes back as `violated`. Marking the coin `decode_suspect` and raising an alarm is planned for the wiring piece and doesn't exist yet. The invariant cannot see a constants change that keeps the 279.9M gap, nor one to the SOL side alone. The planned startup check would catch such a change only at the next restart. The curve tracker work (#45) adds a SOL-side check on every standard-coin snapshot, which covers the SOL side while running.
 
 ## Failure modes
 

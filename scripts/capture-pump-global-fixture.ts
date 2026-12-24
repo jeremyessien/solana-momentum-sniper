@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { renameSync, rmSync, writeFileSync } from 'node:fs';
 import { address, createSolanaRpc } from '@solana/kit';
 import {
@@ -52,12 +53,14 @@ const fixture = {
   layoutSource: IDL_SOURCE,
   dataBase64,
 };
-const temp = `${OUTPUT}.${process.pid}.tmp`;
+const temp = `${OUTPUT}.${randomUUID()}.tmp`;
 try {
   writeFileSync(temp, `${JSON.stringify(fixture, null, 2)}\n`);
   renameSync(temp, OUTPUT);
 } catch (error) {
-  rmSync(temp, { force: true });
+  try {
+    rmSync(temp, { force: true });
+  } catch {}
   fail(`write failed: ${error instanceof Error ? error.message : String(error)}`);
 }
 console.log(`wrote ${OUTPUT} at slot ${fixture.slot}`);
