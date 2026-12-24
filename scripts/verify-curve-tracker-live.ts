@@ -141,7 +141,7 @@ const tracker = createCurveTracker({
     if (event.type === 'snapshot') {
       snapshots.push(event.snapshot);
       snapshotAtMs.push(elapsedMs());
-    } else {
+    } else if (event.type === 'ended') {
       ended.push(event.ended);
       endedAtMs.set(event.ended.mint, elapsedMs());
     }

@@ -3,6 +3,7 @@ import type {
   AccountSubscriptionEvent,
   SubscribeOutcome,
 } from '../infrastructure/solana/accountSubscriptionConnection.js';
+import type { BondingCurveDecodeError } from '../shared/bondingCurveState.js';
 import type {
   CurveSnapshotObserved,
   CurveTrackingEnded,
@@ -20,7 +21,14 @@ const BACKFILL_BATCH_SIZE = 100;
 
 export type CurveTrackerEvent =
   | { readonly type: 'snapshot'; readonly snapshot: CurveSnapshotObserved }
-  | { readonly type: 'ended'; readonly ended: CurveTrackingEnded };
+  | { readonly type: 'ended'; readonly ended: CurveTrackingEnded }
+  | {
+      readonly type: 'decode_failed';
+      readonly mint: string;
+      readonly curveAddress: string;
+      readonly error: BondingCurveDecodeError;
+      readonly bytes: number;
+    };
 
 export type CurveSubscriptions = {
   readonly subscribe: (address: string) => SubscribeOutcome;
@@ -119,10 +127,25 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
     ) {
       return;
     }
-    const decoded = decodeBondingCurve(new Uint8Array(Buffer.from(dataBase64, 'base64')));
+    const data = new Uint8Array(Buffer.from(dataBase64, 'base64'));
+    const decoded = decodeBondingCurve(data);
     if (decoded.kind === 'err') {
       curve.decodeFailures += 1;
       decodeFailures += 1;
+      // Only the first per coin: an account that isn't a curve fails on every read.
+      if (curve.decodeFailures === 1) {
+        try {
+          emit({
+            type: 'decode_failed',
+            mint: curve.mint,
+            curveAddress: curve.curveAddress,
+            error: decoded.error,
+            bytes: data.length,
+          });
+        } catch {
+          consumerFailures += 1;
+        }
+      }
       return;
     }
     curve.lastSlot = slot;

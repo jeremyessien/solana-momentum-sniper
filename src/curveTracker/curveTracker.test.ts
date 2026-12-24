@@ -350,6 +350,26 @@ describe('notifications', () => {
     await harness.stop();
   });
 
+  test('only the first decode failure of a coin is reported, with the error and the size', async () => {
+    const harness = setup();
+    await harness.track(launchOf(fixture('mayhem_live').mint));
+    notifyWith(harness, 'mayhem_live', 10n, '');
+    notifyWith(harness, 'mayhem_live', 11n, '');
+    notifyWith(harness, 'mayhem_live', 12n, '');
+
+    expect(harness.events.filter((e) => e.type === 'decode_failed')).toEqual([
+      {
+        type: 'decode_failed',
+        mint: fixture('mayhem_live').mint,
+        curveAddress: fixture('mayhem_live').curveAddress,
+        error: { kind: 'too_short', length: 0 },
+        bytes: 0,
+      },
+    ]);
+    expect(harness.tracker.stats().decodeFailures).toBe(3);
+    await harness.stop();
+  });
+
   test('notifications for untracked curves or with no data are ignored', async () => {
     const harness = setup();
     await harness.track(launchOf(fixture('mayhem_live').mint));
