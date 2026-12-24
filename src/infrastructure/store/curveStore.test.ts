@@ -589,6 +589,47 @@ describe('launches', () => {
   });
 });
 
+describe('block gaps', () => {
+  test('a block waits from its refusal until it is confirmed, once however often it is refused', () => {
+    const h = started();
+    h.store.recordBlocksWaiting([7n], 'refused', new Date(T0 + 1_000));
+    h.store.recordBlocksWaiting([7n, 8n], 'resubscribing', new Date(T0 + 2_000));
+    h.store.recordBlockConfirmed(7n, new Date(T0 + 3_000));
+    h.store.recordBlockConfirmed(9n, new Date(T0 + 3_000));
+    h.store.recordBlocksWaiting([7n], 'refused', new Date(T0 + 4_000));
+
+    expect(
+      h.db
+        .prepare(
+          'SELECT session_id, block, reason, opened_at_ms, confirmed_at_ms FROM block_gaps ORDER BY id',
+        )
+        .all(),
+    ).toEqual([
+      {
+        session_id: 1n,
+        block: 7n,
+        reason: 'refused',
+        opened_at_ms: BigInt(T0 + 1_000),
+        confirmed_at_ms: BigInt(T0 + 3_000),
+      },
+      {
+        session_id: 1n,
+        block: 8n,
+        reason: 'resubscribing',
+        opened_at_ms: BigInt(T0 + 2_000),
+        confirmed_at_ms: null,
+      },
+      {
+        session_id: 1n,
+        block: 7n,
+        reason: 'refused',
+        opened_at_ms: BigInt(T0 + 4_000),
+        confirmed_at_ms: null,
+      },
+    ]);
+  });
+});
+
 describe('feed gaps', () => {
   test('a gap is opened on drop and closed on restore', () => {
     const h = started();

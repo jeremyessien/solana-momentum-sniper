@@ -5,7 +5,12 @@
 //
 // Opens the database read-only, so it is safe to point at the live file while the observer runs.
 import Database from 'better-sqlite3';
-import { createCoinReader, listTradableCoins, readDataHoles } from '../src/paperSim/coinHistory.js';
+import {
+  createCoinReader,
+  listTradableCoins,
+  readBlockHoles,
+  readDataHoles,
+} from '../src/paperSim/coinHistory.js';
 import { PUMP_CURVE_FEES } from '../src/paperSim/curveQuote.js';
 import {
   type ReplaySettings,
@@ -39,6 +44,7 @@ if (path === undefined) {
 const db = new Database(path, { readonly: true, fileMustExist: true });
 const coins = listTradableCoins(db);
 const holes = readDataHoles(db);
+const blockHoles = readBlockHoles(db);
 const readCoin = createCoinReader(db);
 
 type Run = { readonly setting: RuleSetting; readonly latencyMs: number };
@@ -73,7 +79,10 @@ for (const launchId of coins.launchIds) {
   detectedAtMs.push(history.value.detectedAtMs);
   snapshots += history.value.snapshots.length;
   for (const [i, run] of runs.entries()) {
-    const settings = settingsByLatency.get(run.latencyMs) as ReplaySettings;
+    const shared = settingsByLatency.get(run.latencyMs) as ReplaySettings;
+    const ownHoles = blockHoles.get(history.value.creationBlock);
+    const settings =
+      ownHoles === undefined ? shared : { ...shared, holes: [...holes, ...ownHoles] };
     const replay = replayCoin(history.value, run.setting.rule, settings);
     if (replay.kind === 'traded') tradesByRun[i]?.push(replay.trade);
     else if (replay.kind === 'unfilled') unfilledAtByRun[i]?.push(history.value.detectedAtMs);
@@ -109,7 +118,7 @@ console.log(
     `(${detectedAtMs.filter((t) => t >= splitMs).length} coins)`,
 );
 console.log(
-  `Data holes: ${holes.length}; snapshots the observer dropped or refused since the first coin: ` +
+  `Data holes: ${holes.length} shared, ${[...blockHoles.values()].reduce((n, h) => n + h.length, 0)} in single blocks; snapshots the observer dropped or refused since the first coin: ` +
     `${lost.dropped} and ${lost.refused} (a running session's counts are only written when it ends)`,
 );
 console.log(

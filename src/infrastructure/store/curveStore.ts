@@ -29,6 +29,8 @@ export type PeriodCounts = {
   }[];
 };
 
+export type BlockGapReason = 'refused' | 'resubscribing';
+
 export type CurveStore = {
   readonly startSession: () => void;
   readonly endSession: (reason: string) => void;
@@ -37,6 +39,12 @@ export type CurveStore = {
   readonly recordTrackingEnded: (ended: CurveTrackingEnded) => void;
   readonly recordFeedDropped: (feed: Feed, at: Date) => void;
   readonly recordFeedRestored: (feed: Feed, at: Date) => void;
+  readonly recordBlocksWaiting: (
+    blocks: readonly bigint[],
+    reason: BlockGapReason,
+    at: Date,
+  ) => void;
+  readonly recordBlockConfirmed: (block: bigint, at: Date) => void;
   readonly flush: () => void;
   readonly start: (signal: AbortSignal) => Promise<void>;
   readonly stats: () => CurveStoreStats;
@@ -111,6 +119,22 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
   const closeFeedGap = db.prepare(`
     UPDATE feed_gaps SET restored_at_ms = ?
      WHERE session_id = ? AND feed = ? AND restored_at_ms IS NULL
+  `);
+
+  const openBlockGap = db.prepare(`
+    INSERT INTO block_gaps (session_id, block, reason, opened_at_ms)
+    SELECT :session, :block, :reason, :at
+     WHERE NOT EXISTS (SELECT 1 FROM block_gaps
+                        WHERE session_id = :session AND block = :block AND confirmed_at_ms IS NULL)
+  `);
+  const openBlockGaps = db.transaction(
+    (session: bigint, blocks: readonly bigint[], reason: BlockGapReason, at: number) => {
+      for (const block of blocks) openBlockGap.run({ session, block, reason, at });
+    },
+  );
+  const closeBlockGap = db.prepare(`
+    UPDATE block_gaps SET confirmed_at_ms = ?
+     WHERE session_id = ? AND block = ? AND confirmed_at_ms IS NULL
   `);
 
   const launchesByDetection = db.prepare(`
@@ -250,6 +274,12 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
     },
     recordFeedRestored: (feed, at) => {
       closeFeedGap.run(at.getTime(), requireSession(), feed);
+    },
+    recordBlocksWaiting: (blocks, reason, at) => {
+      openBlockGaps(requireSession(), blocks, reason, at.getTime());
+    },
+    recordBlockConfirmed: (block, at) => {
+      closeBlockGap.run(at.getTime(), requireSession(), block);
     },
     flush,
     start: async (signal) => {
