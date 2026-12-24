@@ -577,22 +577,35 @@ describe('feed gaps', () => {
     ]);
   });
 
-  test('a feed that stayed up 30 s starts a new outage when it drops again', async () => {
+  // Each check falls as the feed drops, so it sees how long the outage is counted as running.
+  const flapping = async (upMs: number, backoffs: number[]) => {
     const h = setup();
     await settle();
-    // Each check falls while the feed is down, a minute after it last came back.
-    for (let i = 0; i < 4; i++) {
+    for (const backoffMs of backoffs) {
       h.rpcSockets.at(-1)?.close();
       await settle();
       await h.release(WATCHDOG_INTERVAL_MS);
-      h.advance(1_000);
-      await h.release(1_000);
+      h.advance(backoffMs);
+      await h.release(backoffMs);
       await settle();
-      h.advance(60_000);
+      h.advance(upMs);
     }
+    h.rpcSockets.at(-1)?.close();
+    await settle();
+    await h.release(WATCHDOG_INTERVAL_MS);
     await h.stop();
+    return h.notified.filter((m) => m.includes('connection down'));
+  };
 
-    expect(h.notified.filter((m) => m.includes('connection down'))).toEqual([]);
+  test('a feed up for just under 30 s each time is one outage', async () => {
+    expect(await flapping(29_999, [1_000, 2_000, 4_000, 8_000, 10_000])).toEqual([
+      '🚨 Helius connection down for 2 min',
+    ]);
+  });
+
+  test('a feed that stays up 30 s starts a new outage when it drops again', async () => {
+    // Up 30 s counts as stable, so the backoff starts again at 1 s each time.
+    expect(await flapping(30_000, [1_000, 1_000, 1_000, 1_000, 1_000])).toEqual([]);
   });
 
   test('each daily summary counts only the Helius calls of its own day', async () => {

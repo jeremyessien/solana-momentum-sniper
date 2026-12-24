@@ -2,8 +2,8 @@ import type { Clock } from '../clock/clock.js';
 import type { Logger } from '../logger/logger.js';
 
 const INITIAL_BACKOFF_MS = 1_000;
-// A refused attempt fails at once and a silent one within OPEN_TIMEOUT_MS, so at 10 s retries stay
-// at six a minute or fewer and a restored network is noticed within ~25 s. Each socket opened costs
+// A refused attempt fails at once and a silent one within OPEN_TIMEOUT_MS, so once the wait reaches
+// 10 s retries stay at six a minute or fewer and a restored network is noticed within ~25 s. Each socket opened costs
 // one Helius credit; they are counted towards the budget alarm.
 const MAX_BACKOFF_MS = 10_000;
 export const STABLE_CONNECTION_MS = 30_000;
