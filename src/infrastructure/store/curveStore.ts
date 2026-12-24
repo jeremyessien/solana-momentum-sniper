@@ -100,7 +100,7 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
   const stopOpenLaunches = db.prepare(
     "UPDATE launches SET ended_at_ms = ?, end_reason = 'stopped' WHERE session_id = ? AND ended_at_ms IS NULL",
   );
-  const closeCrashedSessions = db.transaction((): CrashedSessionsClosed => {
+  const closeCrashedSessions = db.transaction((nowMs: number): CrashedSessionsClosed => {
     let sessions = 0;
     let launches = 0;
     const rows = allSessions.all() as {
@@ -110,7 +110,8 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
     }[];
     for (const [i, session] of rows.entries()) {
       if (session.ended_at_ms !== null) continue;
-      const nextStart = rows[i + 1]?.started_at_ms ?? I64_MAX;
+      // The newest one ends before the session about to start, as it will in the simulator.
+      const nextStart = rows[i + 1]?.started_at_ms ?? BigInt(nowMs);
       const last = lastObservedBetween.get(session.started_at_ms, nextStart) as {
         t: bigint | null;
       };
@@ -264,8 +265,9 @@ export const createCurveStore = (config: CurveStoreConfig): CurveStore => {
   return {
     startSession: () => {
       if (sessionId !== undefined) throw new Error('curve store: session already started');
-      const closed = closeCrashedSessions();
-      sessionId = BigInt(insertSession.run(clock.now().getTime()).lastInsertRowid);
+      const nowMs = clock.now().getTime();
+      const closed = closeCrashedSessions(nowMs);
+      sessionId = BigInt(insertSession.run(nowMs).lastInsertRowid);
       return closed;
     },
     endSession: (reason) => {

@@ -211,6 +211,21 @@ describe('sessions', () => {
     ]);
   });
 
+  test('after a clock step back, a crashed session ends before the new session starts', () => {
+    const h = started();
+    const traded = h.tracked('standard_traded');
+    h.store.recordSnapshot(snapshotOf(traded, 1n, { observedAt: new Date(T0 + 400) }));
+    h.store.recordSnapshot(snapshotOf(traded, 2n, { observedAt: new Date(T0 + 10_000) }));
+    h.store.flush();
+    h.advance(5_000);
+
+    h.restart().startSession();
+    expect(h.db.prepare('SELECT id, started_at_ms, ended_at_ms FROM sessions').all()).toEqual([
+      { id: 1n, started_at_ms: BigInt(T0), ended_at_ms: BigInt(T0 + 400) },
+      { id: 2n, started_at_ms: BigInt(T0 + 5_000), ended_at_ms: null },
+    ]);
+  });
+
   test('a session that observed nothing before it crashed ends at its start', () => {
     const h = started();
     h.advance(5_000);
