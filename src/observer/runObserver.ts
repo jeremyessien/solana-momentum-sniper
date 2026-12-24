@@ -25,6 +25,9 @@ import { formatDailySummary, msUntilNextUtcMidnight } from './dailySummary.js';
 import { evaluateWatchdog, initialWatchdogState, type WatchdogState } from './watchdog.js';
 
 export const STATS_INTERVAL_MS = 10 * 60_000;
+// A watchdog tick this late means the process was paused, by sleep or a freeze. The monotonic clock
+// counts time asleep, so the gap shows in full.
+export const PAUSE_LATE_MS = 30_000;
 export const WATCHDOG_INTERVAL_MS = 30_000;
 export const GLOBAL_READ_ATTEMPTS = 3;
 export const GLOBAL_RETRY_DELAY_MS = 2_000;
@@ -117,6 +120,8 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
   // A feed that drops again before it has stayed up keeps its outage's start, so a socket that
   // opens and closes straight away still counts as down and raises the alarm.
   let lastOutage: { readonly sinceMs: number; readonly restoredAtMs: number } | undefined;
+  // When the open feed_gaps row began, so a pause records only what that row doesn't cover.
+  let openGapFrom: Date | undefined;
 
   const flaggedCurves = new Set<string>();
   let invariantViolations = 0;
@@ -206,6 +211,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         lastOutage !== undefined && nowMs - lastOutage.restoredAtMs < STABLE_CONNECTION_MS
           ? lastOutage.sinceMs
           : nowMs;
+      openGapFrom = at;
       recordGap('feed dropped', () => store.recordFeedDropped('helius', at));
     },
     onRestored: (at) => {
@@ -213,6 +219,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         lastOutage = { sinceMs: heliusDownSinceMs, restoredAtMs: clock.monotonicMs() };
       }
       heliusDownSinceMs = undefined;
+      openGapFrom = undefined;
       recordGap('feed restored', () => store.recordFeedRestored('helius', at));
     },
     ...(deps.connectRpc === undefined ? {} : { connect: deps.connectRpc }),
@@ -313,17 +320,39 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
       });
   };
 
+  // A socket can outlive a sleep, or be found dead only after the wake, so the feed's own drop and
+  // restore would mark the sleep as live data in which nothing traded.
+  const recordPause = (pausedMs: number): void => {
+    const nowAt = clock.now();
+    const from = new Date(nowAt.getTime() - pausedMs);
+    const to = openGapFrom !== undefined && openGapFrom < nowAt ? openGapFrom : nowAt;
+    if (from < to) recordGap('pause', () => store.recordFeedPaused('helius', from, to));
+    logger.warn({ pausedMs }, 'observer was paused');
+    const length =
+      pausedMs < 2 * 60_000
+        ? `${Math.round(pausedMs / 1_000)} s`
+        : `${Math.round(pausedMs / 60_000)} min`;
+    deps.notify(
+      `⚠️ the observer was paused for ${length}, most likely by the machine sleeping; that stretch is marked as a gap in the data`,
+    );
+  };
+
   let watchdog: WatchdogState = initialWatchdogState;
   const runWatchdog = async (): Promise<void> => {
+    let lastTickAtMs = clock.monotonicMs();
     while (!statsStop.signal.aborted) {
       try {
         await clock.sleep(WATCHDOG_INTERVAL_MS, { signal: statsStop.signal });
       } catch {
         return;
       }
+      const nowMs = clock.monotonicMs();
+      const sinceLastTickMs = nowMs - lastTickAtMs;
+      lastTickAtMs = nowMs;
+      if (sinceLastTickMs - WATCHDOG_INTERVAL_MS >= PAUSE_LATE_MS) recordPause(sinceLastTickMs);
       refreshPowerSource();
       const result = evaluateWatchdog(watchdog, {
-        nowMs: clock.monotonicMs(),
+        nowMs,
         startedAtMs,
         lastCreatedLaunchAtMs,
         lastNotificationAtMs,
