@@ -22,6 +22,7 @@ const healthy = (nowMs: number, overrides: Partial<Observation> = {}): Observati
   lastNotificationAtMs: nowMs,
   blocks: 23,
   heliusDownSinceMs: undefined,
+  resumedAtMs: undefined,
   onBatterySinceMs: undefined,
   heliusBytes: 0,
   heliusCalls: 0,
@@ -102,6 +103,20 @@ describe('no notifications', () => {
   test('fires when no block is subscribed, saying so', () => {
     expect(run([healthy(NO_NOTIFICATIONS_MS, { lastNotificationAtMs: 0, blocks: 0 })])).toEqual([
       ['🚨 0 creation blocks subscribed but no Helius update for 3 min'],
+    ]);
+  });
+});
+
+describe('after a pause', () => {
+  test('quiet time counts from the end of the pause', () => {
+    const resumed = 64 * MIN;
+    const quiet = (nowMs: number) =>
+      healthy(nowMs, { lastCreatedLaunchAtMs: 0, lastNotificationAtMs: 0, resumedAtMs: resumed });
+    const messages = run([quiet(resumed), quiet(resumed + NO_NOTIFICATIONS_MS)]);
+
+    expect(messages).toEqual([
+      [],
+      ['🚨 23 creation blocks subscribed but no Helius update for 3 min'],
     ]);
   });
 });

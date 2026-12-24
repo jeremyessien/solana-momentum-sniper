@@ -21,6 +21,9 @@ export type Observation = {
   readonly lastNotificationAtMs: number | undefined;
   readonly blocks: number;
   readonly heliusDownSinceMs: number | undefined;
+  // The end of the latest pause, such as a sleep. Quiet time counts from it, since nothing could be
+  // seen while paused.
+  readonly resumedAtMs: number | undefined;
   readonly onBatterySinceMs: number | undefined;
   readonly heliusBytes: number;
   readonly heliusCalls: number;
@@ -145,7 +148,12 @@ export const evaluateWatchdog = (
   const launchWatch = nextWatch(state.launchWatch, blind, o.nowMs);
   const notificationWatch = nextWatch(state.notificationWatch, blind, o.nowMs);
   const quietFor = (lastAtMs: number | undefined, watch: Watch): number =>
-    o.nowMs - Math.max(lastAtMs ?? o.startedAtMs, watch.sinceMs ?? o.startedAtMs);
+    o.nowMs -
+    Math.max(
+      lastAtMs ?? o.startedAtMs,
+      watch.sinceMs ?? o.startedAtMs,
+      o.resumedAtMs ?? o.startedAtMs,
+    );
   const recent = (lastAtMs: number | undefined, withinMs: number): boolean =>
     lastAtMs !== undefined && o.nowMs - lastAtMs < withinMs;
   const downFor = (sinceMs: number | undefined): number =>
