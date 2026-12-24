@@ -251,6 +251,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         refusedSubscriptions,
         gapWriteFailures,
         failedUnsubscribes: subscriptions.failedUnsubscribes(),
+        unansweredRequestDrops: subscriptions.unansweredRequestDrops(),
       },
       'observer stats',
     );
@@ -286,6 +287,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         ...heliusUsage(),
         dataErrors: tracker.stats().decodeFailures + invariantViolations,
         refusedSubscriptions,
+        unansweredRequestDrops: subscriptions.unansweredRequestDrops(),
       });
       watchdog = result.state;
       for (const message of result.messages) {

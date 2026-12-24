@@ -796,9 +796,31 @@ describe('watchdog', () => {
         .requests()
         .map((r) => r.params[0]),
     ).toEqual(['program-for-7', 'program-for-8']);
-    expect(harness.logLines.some((l) => l.includes('left a request unanswered for 60 s'))).toBe(
-      true,
-    );
+    expect(
+      harness.logLines.some((l) => l.includes('left a request unanswered for 60 s: subscribe 7')),
+    ).toBe(true);
+    expect(harness.connection.unansweredRequestDrops()).toBe(1);
+    await harness.stop();
+  });
+
+  test('a request left unanswered on every socket backs off instead of reconnecting each minute', async () => {
+    const harness = setup();
+    await openWith(harness, BLOCK_A);
+    for (let socketIndex = 0; socketIndex < 3; socketIndex++) {
+      if (socketIndex > 0) {
+        harness.socket(socketIndex).emit({ type: 'open' });
+        await flush();
+      }
+      for (let elapsed = 0; elapsed < 60_000; elapsed += 5_000) {
+        harness.advance(5_000);
+        await harness.tickWatchdog();
+        answerHeartbeats(harness, socketIndex);
+      }
+      await flush();
+    }
+    expect(harness.sockets).toHaveLength(4);
+    expect(harness.sleepCalls).toEqual([1_000, 2_000, 4_000]);
+    expect(harness.connection.unansweredRequestDrops()).toBe(3);
     await harness.stop();
   });
 

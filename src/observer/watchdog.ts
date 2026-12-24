@@ -24,6 +24,7 @@ export type Observation = {
   readonly heliusCalls: number;
   readonly dataErrors: number;
   readonly refusedSubscriptions: number;
+  readonly unansweredRequestDrops: number;
 };
 
 type AlarmName = 'no_launches' | 'no_notifications' | 'helius_down' | 'budget';
@@ -39,6 +40,7 @@ export type WatchdogState = {
   readonly usageSamples: readonly { readonly atMs: number; readonly credits: number }[];
   readonly dataErrors: Reported;
   readonly refusedSubscriptions: Reported;
+  readonly unansweredRequestDrops: Reported;
 };
 
 type Reported = { readonly count: number; readonly atMs: number | undefined };
@@ -58,6 +60,7 @@ export const initialWatchdogState: WatchdogState = {
   usageSamples: [],
   dataErrors: { count: 0, atMs: undefined },
   refusedSubscriptions: { count: 0, atMs: undefined },
+  unansweredRequestDrops: { count: 0, atMs: undefined },
 };
 
 export const heliusCredits = (bytes: number, calls: number): number =>
@@ -219,6 +222,16 @@ export const evaluateWatchdog = (
     (added) => `Helius refused ${added} more creation block subscriptions (check the logs)`,
     messages,
   );
+  // Each such reconnect looks like a short drop, too short for helius_down, so a request Helius
+  // never answers could otherwise cost a reconnect a minute unseen.
+  const unansweredRequestDrops = reportGrowth(
+    state.unansweredRequestDrops,
+    o.unansweredRequestDrops,
+    o.nowMs,
+    (added) =>
+      `Helius left a request unanswered for 60 s; reconnected ${added} more times for it (check the logs)`,
+    messages,
+  );
 
   return {
     state: {
@@ -228,6 +241,7 @@ export const evaluateWatchdog = (
       usageSamples,
       dataErrors,
       refusedSubscriptions,
+      unansweredRequestDrops,
     },
     messages,
   };
