@@ -1,4 +1,6 @@
 import type Database from 'better-sqlite3';
+import { creationBlockSubscription } from '../curveTracker/creationBlocks.js';
+import { createCreationBlockWatcher } from '../curveTracker/creationBlockWatcher.js';
 import { checkQuoteInvariant, checkReserveInvariant } from '../curveTracker/curveProgress.js';
 import { type CurveTrackerEvent, createCurveTracker } from '../curveTracker/curveTracker.js';
 import {
@@ -6,36 +8,24 @@ import {
   decodePumpGlobal,
   PUMP_GLOBAL_ADDRESS,
 } from '../curveTracker/decodePumpGlobal.js';
-import { routePumpPortalFrame } from '../detection/routePumpPortalFrame.js';
 import type { Clock } from '../infrastructure/clock/clock.js';
 import type { Logger } from '../infrastructure/logger/logger.js';
-import {
-  type ConnectPumpPortal,
-  createPumpPortalConnection,
-} from '../infrastructure/pumpportal/pumpPortalConnection.js';
+import type { ReadAccounts, ReadSlot } from '../infrastructure/solana/fetchAccounts.js';
 import {
   type ConnectRpcSocket,
-  createAccountSubscriptionConnection,
-} from '../infrastructure/solana/accountSubscriptionConnection.js';
-import type { ReadAccounts } from '../infrastructure/solana/fetchAccounts.js';
+  createProgramSubscriptionConnection,
+  type ProgramSubscriptionEvent,
+} from '../infrastructure/solana/programSubscriptionConnection.js';
 import { createCurveStore } from '../infrastructure/store/curveStore.js';
 import type { LaunchConstants } from '../shared/launchConstants.js';
 import { err, ok, type Result } from '../shared/result.js';
 import { formatDailySummary, msUntilNextUtcMidnight } from './dailySummary.js';
 import { evaluateWatchdog, initialWatchdogState, type WatchdogState } from './watchdog.js';
 
-export const MAX_SUBSCRIPTIONS = 900;
 export const STATS_INTERVAL_MS = 10 * 60_000;
 export const WATCHDOG_INTERVAL_MS = 30_000;
-// Mayhem coins are about 70% of launches and of Helius traffic; tracking them does not fit the
-// free plan (#56).
-export const TRACK_MAYHEM_COINS = false;
 export const GLOBAL_READ_ATTEMPTS = 3;
 export const GLOBAL_RETRY_DELAY_MS = 2_000;
-export const PUMPPORTAL_SUBSCRIPTIONS = [
-  JSON.stringify({ method: 'subscribeNewToken' }),
-  JSON.stringify({ method: 'subscribeMigration' }),
-];
 
 export type ObserverDeps = {
   readonly clock: Clock;
@@ -43,12 +33,11 @@ export type ObserverDeps = {
   readonly db: Database.Database;
   readonly rpcWsUrl: string;
   readonly fetchAccounts: ReadAccounts;
+  readonly fetchSlot: ReadSlot;
   readonly createInternalId: () => string;
   readonly notify: (text: string) => void;
   readonly signal: AbortSignal;
   readonly connectRpc?: ConnectRpcSocket;
-  readonly connectPumpPortal?: ConnectPumpPortal;
-  readonly pumpPortalUrl?: string;
 };
 
 export type ObserverOutcome =
@@ -116,41 +105,71 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
   const store = createCurveStore({ db, clock, logger });
   store.startSession();
   const startedAtMs = clock.monotonicMs();
-  let lastLaunchAtMs: number | undefined;
+  let lastCreatedLaunchAtMs: number | undefined;
   let lastNotificationAtMs: number | undefined;
   let heliusDownSinceMs: number | undefined;
-  let pumpPortalDownSinceMs: number | undefined;
 
-  const flaggedMints = new Set<string>();
+  const flaggedCurves = new Set<string>();
   let invariantViolations = 0;
-  let trackCallFailures = 0;
+  let refusedSubscriptions = 0;
   let heliusCalls = 0;
   const fetchAccounts: ReadAccounts = (addresses) => {
     heliusCalls += 1;
     return deps.fetchAccounts(addresses);
   };
+  const fetchSlot: ReadSlot = () => {
+    heliusCalls += 1;
+    return deps.fetchSlot();
+  };
   const heliusUsage = () => ({ heliusBytes: subscriptions.bytesReceived(), heliusCalls });
-  let mayhemSkipped = 0;
   const checkSnapshot = (event: Extract<CurveTrackerEvent, { type: 'snapshot' }>): void => {
     const { snapshot } = event;
     const reserve = checkReserveInvariant(snapshot.state, constants.value);
     const quote = checkQuoteInvariant(snapshot.state, constants.value);
     if (reserve.kind !== 'violated' && quote.kind !== 'violated') return;
     invariantViolations += 1;
-    if (flaggedMints.has(snapshot.mint)) return;
-    flaggedMints.add(snapshot.mint);
+    if (flaggedCurves.has(snapshot.curveAddress)) return;
+    flaggedCurves.add(snapshot.curveAddress);
     logger.warn(
-      { mint: snapshot.mint, slot: snapshot.slot.toString(), reserve, quote },
+      { curve: snapshot.curveAddress, slot: snapshot.slot.toString(), reserve, quote },
       'curve snapshot breaks an invariant',
     );
   };
 
-  const subscriptions = createAccountSubscriptionConnection({
+  const handleSubscriptionEvent = (event: ProgramSubscriptionEvent): void => {
+    switch (event.type) {
+      case 'notification':
+        lastNotificationAtMs = clock.monotonicMs();
+        watcher.observeSlot(event.slot);
+        tracker.handleNotification({
+          curveAddress: event.account,
+          slot: event.slot,
+          dataBase64: event.dataBase64,
+        });
+        return;
+      case 'subscribed':
+        tracker.handleBlockSubscribed(event.key);
+        return;
+      case 'resubscribed':
+        return;
+      case 'subscribe_failed':
+        refusedSubscriptions += 1;
+        logger.warn(
+          { block: event.key.toString(), reason: event.reason },
+          'creation block subscription refused',
+        );
+        return;
+      default:
+        event satisfies never;
+    }
+  };
+
+  const subscriptions = createProgramSubscriptionConnection({
     clock,
     logger,
     url: deps.rpcWsUrl,
-    maxSubscriptions: MAX_SUBSCRIPTIONS,
-    onEvent: (event) => tracker.handle(event),
+    paramsFor: creationBlockSubscription,
+    onEvent: handleSubscriptionEvent,
     onDropped: (at) => {
       heliusDownSinceMs = clock.monotonicMs();
       store.recordFeedDropped('helius', at);
@@ -162,29 +181,34 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     ...(deps.connectRpc === undefined ? {} : { connect: deps.connectRpc }),
   });
 
-  const tracker = createCurveTracker({
+  const watcher = createCreationBlockWatcher({
     clock,
     subscriptions,
+    keepBlocks: () => tracker.trackedBlocks(),
+    fetchSlot,
+  });
+
+  const tracker = createCurveTracker({
+    clock,
     fetchAccounts,
+    createInternalId: deps.createInternalId,
     emit: (event) => {
       switch (event.type) {
+        case 'launch':
+          if (event.launch.detection === 'created') lastCreatedLaunchAtMs = clock.monotonicMs();
+          store.recordLaunch(event.launch);
+          return;
         case 'snapshot':
-          if (event.snapshot.source === 'notification') lastNotificationAtMs = clock.monotonicMs();
           checkSnapshot(event);
           store.recordSnapshot(event.snapshot);
           return;
         case 'ended':
-          flaggedMints.delete(event.ended.mint);
+          flaggedCurves.delete(event.ended.curveAddress);
           store.recordTrackingEnded(event.ended);
           return;
         case 'decode_failed':
           logger.warn(
-            {
-              mint: event.mint,
-              curve: event.curveAddress,
-              error: event.error,
-              bytes: event.bytes,
-            },
+            { curve: event.curveAddress, error: event.error, bytes: event.bytes },
             'curve account did not decode',
           );
           return;
@@ -194,51 +218,20 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     },
   });
 
-  const pumpPortal = createPumpPortalConnection({
-    clock,
-    logger,
-    subscribeMessages: PUMPPORTAL_SUBSCRIPTIONS,
-    onFrame: (raw) => {
-      const routed = routePumpPortalFrame(raw, {
-        receivedAt: clock.now(),
-        createInternalId: deps.createInternalId,
-      });
-      if (routed.kind === 'migration') store.recordMigration(routed.migration);
-      if (routed.kind !== 'launch') return;
-      lastLaunchAtMs = clock.monotonicMs();
-      if (!TRACK_MAYHEM_COINS && routed.launch.isMayhemMode === true) {
-        mayhemSkipped += 1;
-        return;
-      }
-      store.recordLaunch(routed.launch);
-      tracker.track(routed.launch).catch((error: unknown) => {
-        trackCallFailures += 1;
-        logger.error({ mint: routed.launch.mint, err: describeError(error) }, 'tracking failed');
-      });
-    },
-    onDropped: (at) => {
-      pumpPortalDownSinceMs = clock.monotonicMs();
-      store.recordFeedDropped('pumpportal', at);
-    },
-    onRestored: (at) => {
-      pumpPortalDownSinceMs = undefined;
-      store.recordFeedRestored('pumpportal', at);
-    },
-    ...(deps.connectPumpPortal === undefined ? {} : { connect: deps.connectPumpPortal }),
-    ...(deps.pumpPortalUrl === undefined ? {} : { url: deps.pumpPortalUrl }),
-  });
-
-  const logStats = (): void =>
+  const logStats = (): void => {
+    const blocks = watcher.stats();
     logger.info(
       {
         tracker: tracker.stats(),
+        blocks: { ...blocks, currentSlot: blocks.currentSlot?.toString() },
         store: store.stats(),
         ...heliusUsage(),
         invariantViolations,
-        mayhemSkipped,
+        refusedSubscriptions,
       },
       'observer stats',
     );
+  };
 
   const statsStop = new AbortController();
   const runStats = async (): Promise<void> => {
@@ -263,14 +256,13 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
       const result = evaluateWatchdog(watchdog, {
         nowMs: clock.monotonicMs(),
         startedAtMs,
-        lastLaunchAtMs,
+        lastCreatedLaunchAtMs,
         lastNotificationAtMs,
-        tracking: tracker.stats().tracking,
+        blocks: subscriptions.subscribed().length,
         heliusDownSinceMs,
-        pumpPortalDownSinceMs,
         ...heliusUsage(),
         dataErrors: tracker.stats().decodeFailures + invariantViolations,
-        trackingFailures: tracker.stats().subscribeFailures + trackCallFailures,
+        refusedSubscriptions,
       });
       watchdog = result.state;
       for (const message of result.messages) {
@@ -280,9 +272,14 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     }
   };
 
-  const runDailySummary = async (): Promise<void> => {
-    let from = clock.now();
-    let previous = { ...store.stats(), ...heliusUsage(), mayhemSkipped };
+  const usageNow = () => ({ ...store.stats(), ...heliusUsage() });
+  // Taken before anything starts, so the first day counts the calls made while starting.
+  const runDailySummary = async (
+    startedAt: Date,
+    baseline: ReturnType<typeof usageNow>,
+  ): Promise<void> => {
+    let from = startedAt;
+    let previous = baseline;
     while (!statsStop.signal.aborted) {
       try {
         await clock.sleep(msUntilNextUtcMidnight(clock.now()), { signal: statsStop.signal });
@@ -291,7 +288,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
       }
       const to = clock.now();
       store.flush();
-      const current = { ...store.stats(), ...heliusUsage(), mayhemSkipped };
+      const current = usageNow();
       deps.notify(
         formatDailySummary({
           from,
@@ -304,7 +301,6 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
           },
           heliusBytes: current.heliusBytes - previous.heliusBytes,
           heliusCalls: current.heliusCalls - previous.heliusCalls,
-          mayhemSkipped: current.mayhemSkipped - previous.mayhemSkipped,
         }),
       );
       from = to;
@@ -312,7 +308,9 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     }
   };
 
-  const stopPumpPortal = new AbortController();
+  const summaryFrom = clock.now();
+  const summaryBaseline = usageNow();
+  const stopWatcher = new AbortController();
   const stopTracker = new AbortController();
   const stopSubscriptions = new AbortController();
   const stopStore = new AbortController();
@@ -320,10 +318,10 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     store: store.start(stopStore.signal),
     subscriptions: subscriptions.start(stopSubscriptions.signal),
     tracker: tracker.start(stopTracker.signal),
-    pumpPortal: pumpPortal.start(stopPumpPortal.signal),
+    watcher: watcher.start(stopWatcher.signal),
     stats: runStats(),
     watchdog: runWatchdog(),
-    summary: runDailySummary(),
+    summary: runDailySummary(summaryFrom, summaryBaseline),
   };
   logger.info('observer running');
 
@@ -346,8 +344,8 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     logger.error({ component: first }, 'observer component exited');
 
   const settle = (promise: Promise<unknown>): Promise<unknown> => promise.catch(() => undefined);
-  stopPumpPortal.abort();
-  await settle(running.pumpPortal);
+  stopWatcher.abort();
+  await settle(running.watcher);
   stopTracker.abort();
   await settle(running.tracker);
   stopSubscriptions.abort();

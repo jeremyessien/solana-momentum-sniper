@@ -6,7 +6,7 @@ import {
 } from '../shared/bondingCurveState.js';
 import { err, ok, type Result } from '../shared/result.js';
 
-const DISCRIMINATOR = [23, 183, 248, 55, 96, 216, 172, 96] as const;
+export const BONDING_CURVE_DISCRIMINATOR = [23, 183, 248, 55, 96, 216, 172, 96] as const;
 const VIRTUAL_TOKEN_RESERVES_OFFSET = 8;
 const VIRTUAL_QUOTE_RESERVES_OFFSET = 16;
 const REAL_TOKEN_RESERVES_OFFSET = 24;
@@ -33,7 +33,7 @@ export const decodeBondingCurve = (
   if (data.length < MINIMUM_LENGTH) {
     return err({ kind: 'too_short', length: data.length });
   }
-  if (!DISCRIMINATOR.every((byte, index) => data[index] === byte)) {
+  if (!BONDING_CURVE_DISCRIMINATOR.every((byte, index) => data[index] === byte)) {
     return err({ kind: 'wrong_discriminator' });
   }
 

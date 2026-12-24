@@ -133,6 +133,86 @@ describe('applyMigrations', () => {
     expect(barTable).toHaveLength(0);
   });
 
+  describe('a migration that rebuilds a referenced table', () => {
+    const PARENT_AND_CHILD = `
+      CREATE TABLE parent (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+      CREATE TABLE child (parent_id INTEGER NOT NULL REFERENCES parent (id));
+      INSERT INTO parent VALUES (1, 'a'), (2, 'b');
+      INSERT INTO child VALUES (1), (2);`;
+    const rebuild = (copied: string) => `-- migrate: foreign_keys=off
+      CREATE TABLE parent_new (id INTEGER PRIMARY KEY, name TEXT);
+      INSERT INTO parent_new SELECT * FROM parent ${copied};
+      DROP TABLE parent;
+      ALTER TABLE parent_new RENAME TO parent;`;
+
+    beforeEach(() => {
+      db.pragma('foreign_keys = ON');
+      writeMigration(dir, '0001_tables.sql', PARENT_AND_CHILD);
+    });
+
+    test('fails without the directive, because dropping the parent breaks the children', () => {
+      writeMigration(
+        dir,
+        '0002_rebuild.sql',
+        rebuild('').replace('-- migrate: foreign_keys=off', ''),
+      );
+
+      expect(() => applyMigrations({ db, migrationsDir: dir, logger: silentLogger })).toThrow(
+        /FOREIGN KEY/,
+      );
+      expect(readUserVersion(db)).toBe(1);
+    });
+
+    test('with the directive it applies, keeps every reference and turns foreign keys back on', () => {
+      writeMigration(dir, '0002_rebuild.sql', rebuild(''));
+
+      applyMigrations({ db, migrationsDir: dir, logger: silentLogger });
+
+      expect(readUserVersion(db)).toBe(2);
+      expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+      expect(() => db.prepare('INSERT INTO child VALUES (9)').run()).toThrow(/FOREIGN KEY/);
+    });
+
+    test('a rebuild that loses referenced rows is rolled back and foreign keys stay on', () => {
+      writeMigration(dir, '0002_rebuild.sql', rebuild('WHERE id = 1'));
+
+      let error: unknown;
+      try {
+        applyMigrations({ db, migrationsDir: dir, logger: silentLogger });
+      } catch (caught) {
+        error = caught;
+      }
+
+      expect(error).toBeInstanceOf(MigrationError);
+      expect((error as MigrationError).detail).toEqual({
+        kind: 'foreign-key',
+        version: 2,
+        violations: 1,
+      });
+      expect(readUserVersion(db)).toBe(1);
+      expect(db.prepare('SELECT count(*) AS n FROM parent').get()).toEqual({ n: 2 });
+      expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
+    });
+
+    test('the directive works in a file with Windows line endings', () => {
+      writeMigration(dir, '0002_rebuild.sql', rebuild('').replaceAll('\n', '\r\n'));
+
+      applyMigrations({ db, migrationsDir: dir, logger: silentLogger });
+
+      expect(readUserVersion(db)).toBe(2);
+    });
+
+    test('a database that had foreign keys off keeps them off', () => {
+      db.pragma('foreign_keys = OFF');
+      writeMigration(dir, '0002_rebuild.sql', rebuild(''));
+
+      applyMigrations({ db, migrationsDir: dir, logger: silentLogger });
+
+      expect(db.pragma('foreign_keys', { simple: true })).toBe(0);
+    });
+  });
+
   test('refuses to run when database version is higher than max migration', () => {
     db.exec('PRAGMA user_version = 99');
     writeMigration(dir, '0001_one.sql', 'CREATE TABLE foo (x INTEGER);');

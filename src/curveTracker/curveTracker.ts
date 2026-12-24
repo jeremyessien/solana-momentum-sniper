@@ -1,299 +1,276 @@
 import type { Clock } from '../infrastructure/clock/clock.js';
 import type {
-  AccountSubscriptionEvent,
-  SubscribeOutcome,
-} from '../infrastructure/solana/accountSubscriptionConnection.js';
-import type { BondingCurveDecodeError } from '../shared/bondingCurveState.js';
-import type {
   CurveSnapshotObserved,
   CurveTrackingEnded,
   CurveTrackingEndReason,
 } from '../shared/curveTracking.js';
-import type { LaunchDetected } from '../shared/launchDetected.js';
-import { curveAddressOf } from './curveAddress.js';
+import type { LaunchDetected, LaunchDetection } from '../shared/launchDetected.js';
+import { blockOf, oldestWatchedBlock } from './creationBlocks.js';
+import {
+  type CurveAccount,
+  type CurveAccountError,
+  decodeCurveAccount,
+  decodeZstdCurveSlice,
+} from './curveAccount.js';
 import { isMigrated } from './curveProgress.js';
-import { decodeBondingCurve } from './decodeBondingCurve.js';
 
 export const TRACKING_WINDOW_MS = 30 * 60_000;
 export const SWEEP_INTERVAL_MS = 5_000;
-const INITIAL_READ_ATTEMPTS = 4;
 const BACKFILL_BATCH_SIZE = 100;
 
 export type CurveTrackerEvent =
+  | { readonly type: 'launch'; readonly launch: LaunchDetected }
   | { readonly type: 'snapshot'; readonly snapshot: CurveSnapshotObserved }
   | { readonly type: 'ended'; readonly ended: CurveTrackingEnded }
   | {
       readonly type: 'decode_failed';
-      readonly mint: string;
       readonly curveAddress: string;
-      readonly error: BondingCurveDecodeError;
+      readonly error: CurveAccountError;
       readonly bytes: number;
     };
 
-export type CurveSubscriptions = {
-  readonly subscribe: (address: string) => SubscribeOutcome;
-  readonly unsubscribe: (address: string) => void;
+export type CurveNotification = {
+  readonly curveAddress: string;
+  readonly slot: bigint;
+  readonly dataBase64: string | null;
 };
 
 export type FetchedAccount = { readonly slot: bigint; readonly dataBase64: string | null };
 
-export type CurveReadSource = 'initial_read' | 'backfill';
-
-// Must time out on its own: reads go out one at a time, so a read that never settles holds up the rest.
+// Must time out on its own: backfill reads go out one batch at a time.
 export type FetchCurveAccounts = (
   addresses: readonly string[],
-  source: CurveReadSource,
 ) => Promise<ReadonlyMap<string, FetchedAccount>>;
 
 export type CurveTrackerStats = {
   readonly tracking: number;
+  readonly launchesCreated: number;
+  readonly launchesLate: number;
+  readonly ignored: number;
   readonly decodeFailures: number;
-  readonly refusedAtCapacity: number;
-  readonly subscribeFailures: number;
   readonly readFailures: number;
   readonly consumerFailures: number;
 };
 
 export type CurveTrackerConfig = {
   readonly clock: Clock;
-  readonly subscriptions: CurveSubscriptions;
   readonly fetchAccounts: FetchCurveAccounts;
+  readonly createInternalId: () => string;
   readonly emit: (event: CurveTrackerEvent) => void;
   readonly trackingWindowMs?: number;
 };
 
 export type CurveTracker = {
-  readonly track: (launch: LaunchDetected) => Promise<void>;
-  readonly handle: (event: AccountSubscriptionEvent) => void;
+  readonly handleNotification: (notification: CurveNotification) => void;
+  // After a reconnect, a block's curves are read once its subscription is confirmed again, so
+  // whatever changed while the connection was down is caught up.
+  readonly handleBlockSubscribed: (block: bigint) => void;
+  // The blocks that must stay subscribed until their curves are done, however far behind they fall.
+  readonly trackedBlocks: () => ReadonlySet<bigint>;
   readonly start: (signal: AbortSignal) => Promise<void>;
   readonly stats: () => CurveTrackerStats;
 };
 
 type TrackedCurve = {
-  readonly mint: string;
   readonly curveAddress: string;
+  readonly block: bigint;
   readonly startedAtMs: number;
   lastSlot: bigint;
   snapshots: number;
   decodeFailures: number;
-  initialReadsLeft: number;
-  confirmed: boolean;
 };
 
 export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => {
-  const { clock, subscriptions, fetchAccounts, emit } = config;
+  const { clock, fetchAccounts, emit } = config;
   const windowMs = config.trackingWindowMs ?? TRACKING_WINDOW_MS;
   const byCurve = new Map<string, TrackedCurve>();
-  const trackedMints = new Set<string>();
+  // Ended curves keep trading while their block is still watched; this stops them being picked up
+  // again as late launches. Each is kept, by its block, until that block is too old to qualify.
+  const endedInBlock = new Map<string, bigint>();
+  let latestSlot: bigint | undefined;
+  const failedCurves = new Set<string>();
+  const backfillQueue = new Set<bigint>();
+  let backfilling = false;
+  let launchesCreated = 0;
+  let launchesLate = 0;
+  let ignored = 0;
   let decodeFailures = 0;
-  let refusedAtCapacity = 0;
-  let subscribeFailures = 0;
   let readFailures = 0;
   let consumerFailures = 0;
   let stopped = false;
 
+  const send = (event: CurveTrackerEvent): void => {
+    try {
+      emit(event);
+    } catch {
+      consumerFailures += 1;
+    }
+  };
+
   const end = (curve: TrackedCurve, reason: CurveTrackingEndReason): void => {
     if (byCurve.get(curve.curveAddress) !== curve) return;
     byCurve.delete(curve.curveAddress);
-    trackedMints.delete(curve.mint);
-    subscriptions.unsubscribe(curve.curveAddress);
-    try {
-      emit({
-        type: 'ended',
-        ended: {
-          mint: curve.mint,
-          curveAddress: curve.curveAddress,
-          reason,
-          endedAt: clock.now(),
-          snapshots: curve.snapshots,
-          decodeFailures: curve.decodeFailures,
-        },
-      });
-    } catch {
-      consumerFailures += 1;
-    }
+    endedInBlock.set(curve.curveAddress, curve.block);
+    send({
+      type: 'ended',
+      ended: {
+        curveAddress: curve.curveAddress,
+        reason,
+        endedAt: clock.now(),
+        snapshots: curve.snapshots,
+        decodeFailures: curve.decodeFailures,
+      },
+    });
   };
 
-  const accept = (
+  const record = (
     curve: TrackedCurve,
     slot: bigint,
-    dataBase64: string | null,
+    account: CurveAccount,
     source: CurveSnapshotObserved['source'],
   ): void => {
-    if (
-      byCurve.get(curve.curveAddress) !== curve ||
-      dataBase64 === null ||
-      slot <= curve.lastSlot
-    ) {
-      return;
-    }
-    const data = new Uint8Array(Buffer.from(dataBase64, 'base64'));
-    const decoded = decodeBondingCurve(data);
-    if (decoded.kind === 'err') {
-      curve.decodeFailures += 1;
-      decodeFailures += 1;
-      // Only the first per coin: an account that isn't a curve fails on every read.
-      if (curve.decodeFailures === 1) {
-        try {
-          emit({
-            type: 'decode_failed',
-            mint: curve.mint,
-            curveAddress: curve.curveAddress,
-            error: decoded.error,
-            bytes: data.length,
-          });
-        } catch {
-          consumerFailures += 1;
-        }
-      }
-      return;
-    }
+    if (slot <= curve.lastSlot) return;
     curve.lastSlot = slot;
     curve.snapshots += 1;
-    try {
-      emit({
-        type: 'snapshot',
-        snapshot: {
-          mint: curve.mint,
-          curveAddress: curve.curveAddress,
-          slot,
-          observedAt: clock.now(),
-          source,
-          state: decoded.value,
-        },
-      });
-    } catch {
-      consumerFailures += 1;
-    } finally {
-      if (isMigrated(decoded.value)) end(curve, 'migrated');
-    }
-  };
-
-  const isCurrent = (curve: TrackedCurve): boolean => byCurve.get(curve.curveAddress) === curve;
-
-  const readAccounts = async (
-    curves: readonly TrackedCurve[],
-    source: CurveReadSource,
-  ): Promise<void> => {
-    for (let i = 0; i < curves.length; i += BACKFILL_BATCH_SIZE) {
-      const batch = curves.slice(i, i + BACKFILL_BATCH_SIZE).filter(isCurrent);
-      if (batch.length === 0) continue;
-      let accounts: ReadonlyMap<string, FetchedAccount>;
-      try {
-        accounts = await fetchAccounts(
-          batch.map((curve) => curve.curveAddress),
-          source,
-        );
-      } catch {
-        readFailures += 1;
-        continue;
-      }
-      for (const curve of batch) {
-        const account = accounts.get(curve.curveAddress);
-        if (account !== undefined) accept(curve, account.slot, account.dataBase64, source);
-      }
-    }
-  };
-
-  // Every read goes through here, one call in flight at a time: whatever is queued meanwhile shares
-  // the next call, which keeps a reconnect burst far below the provider's request rate limit.
-  const queuedReads = new Map<string, { curve: TrackedCurve; source: CurveReadSource }>();
-  let draining = false;
-  const drainReads = async (): Promise<void> => {
-    draining = true;
-    try {
-      while (queuedReads.size > 0) {
-        const batch = [...queuedReads.values()];
-        queuedReads.clear();
-        for (const source of ['initial_read', 'backfill'] as const) {
-          const curves = batch.filter((read) => read.source === source).map((read) => read.curve);
-          if (curves.length > 0) await readAccounts(curves, source);
-        }
-      }
-    } finally {
-      draining = false;
-    }
-  };
-  const queueRead = (curve: TrackedCurve): void => {
-    queuedReads.set(curve.curveAddress, {
-      curve,
-      source: curve.snapshots === 0 ? 'initial_read' : 'backfill',
+    send({
+      type: 'snapshot',
+      snapshot: {
+        curveAddress: curve.curveAddress,
+        slot,
+        observedAt: clock.now(),
+        source,
+        state: account.state,
+      },
     });
-    if (!draining) {
-      drainReads().catch(() => {
-        readFailures += 1;
-      });
-    }
+    if (isMigrated(account.state)) end(curve, 'migrated');
   };
 
-  const track = async (launch: LaunchDetected): Promise<void> => {
-    if (trackedMints.has(launch.mint)) return;
-    trackedMints.add(launch.mint);
-    let curveAddress: string;
-    try {
-      curveAddress = await curveAddressOf(launch.mint);
-    } catch (err) {
-      trackedMints.delete(launch.mint);
-      throw err;
-    }
-    if (stopped) {
-      trackedMints.delete(launch.mint);
+  const failed = (
+    curveAddress: string,
+    curve: TrackedCurve | undefined,
+    error: CurveAccountError,
+    bytes: number,
+  ): void => {
+    decodeFailures += 1;
+    if (curve !== undefined) curve.decodeFailures += 1;
+    // Only the first per curve: an account that doesn't decode fails on every update.
+    if (failedCurves.has(curveAddress)) return;
+    failedCurves.add(curveAddress);
+    send({ type: 'decode_failed', curveAddress, error, bytes });
+  };
+
+  // Late means created in a block the watcher would subscribe anyway. Older blocks stay subscribed
+  // only for curves already tracked, so their other curves predate this run.
+  const detectionOf = (slot: bigint, creationSlot: bigint): LaunchDetection | undefined => {
+    if (creationSlot === 0n) return undefined;
+    if (slot === creationSlot) return 'created';
+    if (slot > creationSlot && blockOf(creationSlot) >= oldestWatchedBlock(slot)) return 'late';
+    return undefined;
+  };
+
+  const handleNotification = (notification: CurveNotification): void => {
+    if (stopped) return;
+    const { curveAddress, slot, dataBase64 } = notification;
+    if (latestSlot === undefined || slot > latestSlot) latestSlot = slot;
+    const tracked = byCurve.get(curveAddress);
+    if (tracked === undefined && endedInBlock.has(curveAddress)) return;
+    if (dataBase64 === null) {
+      failed(curveAddress, tracked, { kind: 'too_short', length: 0 }, 0);
       return;
     }
+    const decoded = decodeZstdCurveSlice(dataBase64);
+    if (decoded.kind === 'err') {
+      failed(curveAddress, tracked, decoded.error, dataBase64.length);
+      return;
+    }
+    if (tracked !== undefined) {
+      record(tracked, slot, decoded.value, 'notification');
+      return;
+    }
+    const { creationSlot, creator } = decoded.value;
+    const detection = detectionOf(slot, creationSlot);
+    if (detection === undefined) {
+      ignored += 1;
+      return;
+    }
+    if (detection === 'created') launchesCreated += 1;
+    else launchesLate += 1;
     const curve: TrackedCurve = {
-      mint: launch.mint,
       curveAddress,
+      block: blockOf(creationSlot),
       startedAtMs: clock.monotonicMs(),
       lastSlot: -1n,
       snapshots: 0,
       decodeFailures: 0,
-      initialReadsLeft: INITIAL_READ_ATTEMPTS,
-      confirmed: false,
     };
     byCurve.set(curveAddress, curve);
-    const outcome = subscriptions.subscribe(curveAddress);
-    if (outcome === 'at_capacity') {
-      refusedAtCapacity += 1;
-      end(curve, 'at_capacity');
+    send({
+      type: 'launch',
+      launch: {
+        internalId: config.createInternalId(),
+        curveAddress,
+        creatorWallet: creator,
+        creationSlot,
+        detectedAt: clock.now(),
+        detection,
+      },
+    });
+    record(curve, slot, decoded.value, 'notification');
+  };
+
+  const backfill = async (): Promise<void> => {
+    backfilling = true;
+    try {
+      while (backfillQueue.size > 0 && !stopped) {
+        const blocks = new Set(backfillQueue);
+        backfillQueue.clear();
+        const curves = [...byCurve.values()].filter((curve) => blocks.has(curve.block));
+        for (let i = 0; i < curves.length; i += BACKFILL_BATCH_SIZE) {
+          const batch = curves.slice(i, i + BACKFILL_BATCH_SIZE);
+          let accounts: ReadonlyMap<string, FetchedAccount>;
+          try {
+            accounts = await fetchAccounts(batch.map((curve) => curve.curveAddress));
+          } catch {
+            readFailures += 1;
+            continue;
+          }
+          for (const curve of batch) {
+            if (byCurve.get(curve.curveAddress) !== curve) continue;
+            const account = accounts.get(curve.curveAddress);
+            if (account === undefined || account.dataBase64 === null) continue;
+            const data = new Uint8Array(Buffer.from(account.dataBase64, 'base64'));
+            const decoded = decodeCurveAccount(data);
+            if (decoded.kind === 'err')
+              failed(curve.curveAddress, curve, decoded.error, data.length);
+            else record(curve, account.slot, decoded.value, 'backfill');
+          }
+        }
+      }
+    } finally {
+      backfilling = false;
+    }
+  };
+
+  const handleBlockSubscribed = (block: bigint): void => {
+    if (stopped) return;
+    if (![...byCurve.values()].some((curve) => curve.block === block)) return;
+    backfillQueue.add(block);
+    if (!backfilling) {
+      backfill().catch(() => {
+        readFailures += 1;
+      });
     }
   };
 
   const sweep = (): void => {
     const nowMs = clock.monotonicMs();
     for (const curve of [...byCurve.values()]) {
-      if (nowMs - curve.startedAtMs >= windowMs) {
-        end(curve, 'window_elapsed');
-      } else if (curve.confirmed && curve.snapshots === 0 && curve.initialReadsLeft > 0) {
-        curve.initialReadsLeft -= 1;
-        queueRead(curve);
-      }
+      if (nowMs - curve.startedAtMs >= windowMs) end(curve, 'window_elapsed');
     }
-  };
-
-  const handle = (event: AccountSubscriptionEvent): void => {
-    switch (event.type) {
-      case 'notification': {
-        const curve = byCurve.get(event.address);
-        if (curve !== undefined) accept(curve, event.slot, event.dataBase64, 'notification');
-        break;
-      }
-      case 'subscribed': {
-        const curve = byCurve.get(event.address);
-        if (curve === undefined) break;
-        curve.confirmed = true;
-        if (curve.snapshots === 0 && curve.initialReadsLeft > 0) curve.initialReadsLeft -= 1;
-        queueRead(curve);
-        break;
-      }
-      case 'resubscribed':
-        break;
-      case 'subscribe_failed': {
-        const curve = byCurve.get(event.address);
-        if (curve === undefined) break;
-        subscribeFailures += 1;
-        end(curve, 'subscribe_failed');
-        break;
-      }
+    if (latestSlot === undefined) return;
+    const oldest = oldestWatchedBlock(latestSlot);
+    for (const [curveAddress, block] of endedInBlock) {
+      if (block < oldest) endedInBlock.delete(curveAddress);
     }
   };
 
@@ -311,14 +288,16 @@ export const createCurveTracker = (config: CurveTrackerConfig): CurveTracker => 
   };
 
   return {
-    track,
-    handle,
+    handleNotification,
+    handleBlockSubscribed,
+    trackedBlocks: () => new Set([...byCurve.values()].map((curve) => curve.block)),
     start,
     stats: () => ({
       tracking: byCurve.size,
+      launchesCreated,
+      launchesLate,
+      ignored,
       decodeFailures,
-      refusedAtCapacity,
-      subscribeFailures,
       readFailures,
       consumerFailures,
     }),

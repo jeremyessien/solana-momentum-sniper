@@ -34,3 +34,16 @@ export const createFetchAccounts = (httpUrl: string): ReadAccounts => {
     return result;
   };
 };
+
+export type ReadSlot = () => Promise<bigint>;
+
+export const createFetchSlot = (httpUrl: string): ReadSlot => {
+  const rpc = createSolanaRpc(httpUrl);
+  return async () =>
+    rpc
+      .getSlot({ commitment: 'confirmed' })
+      .send({ abortSignal: AbortSignal.timeout(RPC_TIMEOUT_MS) })
+      .catch((error: unknown) => {
+        throw new Error(redactApiKey(error instanceof Error ? error.message : String(error)));
+      });
+};
