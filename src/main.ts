@@ -8,6 +8,7 @@ import { createFetchAccounts, createFetchSlot } from './infrastructure/solana/fe
 import { heliusEndpoints, redactApiKey } from './infrastructure/solana/heliusEndpoints.js';
 import { openDatabase } from './infrastructure/store/openDatabase.js';
 import { acquireProcessLock, type ProcessLock } from './infrastructure/store/processLock.js';
+import { createAlertOutbox } from './infrastructure/telegram/alertOutbox.js';
 import {
   checkBotWithRetries,
   createGrammyBotApi,
@@ -107,6 +108,12 @@ const main = async (): Promise<number> => {
   }
   logger.info({ bot: checked.value }, 'telegram bot verified');
   activeTelegram = telegram;
+  const alerts = createAlertOutbox({
+    send: (text, signal) => telegram.sendMessage(text, signal),
+    clock: createSystemClock(),
+    logger,
+  });
+  const alertsDone = alerts.start(controller.signal);
 
   if (config.NODE_ENV === 'test' && config.DATABASE_PATH !== ':memory:') {
     logger.error('refusing to open a file database under NODE_ENV=test');
@@ -140,7 +147,7 @@ const main = async (): Promise<number> => {
         fetchAccounts: createFetchAccounts(endpoints.http),
         fetchSlot: createFetchSlot(endpoints.http),
         createInternalId: () => randomUUID(),
-        notify: (text) => void sendWithin(escapeHtml(text), TELEGRAM_SEND_TIMEOUT_MS),
+        notify: (text) => alerts.notify(escapeHtml(text)),
         signal: controller.signal,
       });
       if (outcome.kind === 'refused_to_start') {
@@ -159,6 +166,8 @@ const main = async (): Promise<number> => {
     }
   } finally {
     lock?.release();
+    controller.abort();
+    await alertsDone;
     logger.info('shutdown complete');
   }
 };

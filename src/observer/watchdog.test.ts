@@ -57,7 +57,7 @@ describe('no launches', () => {
       [],
       ['🚨 no new curve seen in its creation slot for 10 min'],
       [],
-      ['✅ new curves are coming in again'],
+      ['✅ new curves are coming in again (after 15 min)'],
     ]);
   });
 
@@ -93,7 +93,7 @@ describe('no notifications', () => {
     expect(messages).toEqual([
       [],
       ['🚨 21 creation blocks subscribed but no Helius update for 3 min'],
-      ['✅ Helius curve updates are coming in again'],
+      ['✅ Helius curve updates are coming in again (after 4 min)'],
     ]);
   });
 
@@ -125,7 +125,7 @@ describe('Helius down', () => {
       [],
       [],
       [],
-      [`✅ ${label} connection is back`],
+      [`✅ ${label} connection is back (after 4 min)`],
     ]);
   });
 });
@@ -307,7 +307,7 @@ describe('when a check cannot be judged', () => {
       [],
       [],
       [],
-      ['✅ new curves are coming in again'],
+      ['✅ new curves are coming in again (after 42 min)'],
     ]);
   });
 
@@ -342,7 +342,11 @@ describe('when a check cannot be judged', () => {
       }),
     ]);
 
-    expect(messages.slice(1)).toEqual([[], [], ['✅ Helius curve updates are coming in again']]);
+    expect(messages.slice(1)).toEqual([
+      [],
+      [],
+      ['✅ Helius curve updates are coming in again (after 5 min)'],
+    ]);
   });
 
   test('a Helius outage raises only the connection alarm, and the update wait restarts after it', () => {
@@ -355,6 +359,21 @@ describe('when a check cannot be judged', () => {
     ]);
 
     expect(messages.flat().filter((text) => text.includes('update'))).toEqual([]);
+  });
+
+  test('a second long outage before the all-clear counts from the first', () => {
+    const messages = run([
+      healthy(2.5 * MIN, { heliusDownSinceMs: 0 }),
+      healthy(3 * MIN),
+      healthy(6.5 * MIN, { heliusDownSinceMs: 4 * MIN }),
+      healthy(7 * MIN),
+      healthy(7 * MIN + FEED_DOWN_MS),
+    ]);
+
+    expect(messages.flat().filter((text) => text.includes('Helius connection'))).toEqual([
+      '🚨 Helius connection down for 3 min',
+      '✅ Helius connection is back (after 7 min)',
+    ]);
   });
 
   test('a feed that drops again before the all-clear restarts the wait', () => {
@@ -375,7 +394,7 @@ describe('when a check cannot be judged', () => {
       [],
       [],
       [],
-      ['✅ Helius connection is back'],
+      ['✅ Helius connection is back (after 6 min)'],
     ]);
   });
 });

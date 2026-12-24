@@ -1,0 +1,154 @@
+import { afterEach, describe, expect, test } from 'vitest';
+import type { Clock } from '../clock/clock.js';
+import { createLogger } from '../logger/logger.js';
+import {
+  ALERT_ATTEMPT_TIMEOUT_MS,
+  ALERT_QUEUE_LIMIT,
+  ALERT_RETRY_MS,
+  createAlertOutbox,
+} from './alertOutbox.js';
+import type { SendOutcome } from './telegramClient.js';
+
+const flush = async (): Promise<void> => {
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+};
+
+const setup = () => {
+  let nowMs = 0;
+  const sleeps: { ms: number; resolve: () => void }[] = [];
+  const clock: Clock = {
+    now: () => new Date(nowMs),
+    monotonicMs: () => nowMs,
+    sleep: (ms, options) =>
+      new Promise<void>((resolve, reject) => {
+        sleeps.push({ ms, resolve });
+        options?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {
+          once: true,
+        });
+      }),
+  };
+  const logLines: string[] = [];
+  const logger = createLogger(
+    { level: 'info', isDevelopment: false },
+    { write: (line: string) => logLines.push(line) },
+  );
+  const sent: string[] = [];
+  const outcomes: SendOutcome[] = [];
+  const timeouts: number[] = [];
+  const outbox = createAlertOutbox({
+    send: async (text) => {
+      sent.push(text);
+      return outcomes.shift() ?? 'sent';
+    },
+    clock,
+    logger,
+    timeoutSignal: (ms) => {
+      timeouts.push(ms);
+      return new AbortController().signal;
+    },
+  });
+  const controller = new AbortController();
+  const done = outbox.start(controller.signal);
+  return {
+    outbox,
+    sent,
+    outcomes,
+    timeouts,
+    sleeps,
+    logLines,
+    advance: (ms: number) => {
+      nowMs += ms;
+    },
+    retry: async () => {
+      sleeps.shift()?.resolve();
+      await flush();
+    },
+    stop: async () => {
+      controller.abort();
+      await done;
+    },
+  };
+};
+
+let running: ReturnType<typeof setup> | undefined;
+afterEach(async () => {
+  await running?.stop();
+  running = undefined;
+});
+
+describe('alert outbox', () => {
+  test('a message goes out at once, each attempt with its own timeout', async () => {
+    const h = setup();
+    running = h;
+    h.outbox.notify('one');
+    await flush();
+
+    expect(h.sent).toEqual(['one']);
+    expect(h.timeouts).toEqual([ALERT_ATTEMPT_TIMEOUT_MS]);
+    expect(h.outbox.stats()).toEqual({ queued: 0, dropped: 0 });
+  });
+
+  test('a failed message waits and is tried again, and later ones wait behind it', async () => {
+    const h = setup();
+    running = h;
+    h.outcomes.push('failed', 'failed');
+    h.outbox.notify('down');
+    await flush();
+    h.outbox.notify('back');
+    await flush();
+    expect(h.sent).toEqual(['down']);
+    expect(h.sleeps.map((s) => s.ms)).toEqual([ALERT_RETRY_MS]);
+
+    await h.retry();
+    expect(h.sent).toEqual(['down', 'down']);
+    await h.retry();
+    expect(h.sent).toEqual(['down', 'down', 'down', 'back']);
+    expect(h.outbox.stats().queued).toBe(0);
+  });
+
+  test('a message delivered over a minute late says how long ago it was raised', async () => {
+    const h = setup();
+    running = h;
+    h.outcomes.push('failed');
+    h.outbox.notify('🚨 Helius connection down for 2 min');
+    await flush();
+    h.advance(61 * 60_000);
+    await h.retry();
+
+    expect(h.sent.at(-1)).toBe('🚨 Helius connection down for 2 min\n(raised 61 min ago)');
+  });
+
+  test('a refused message is not tried again', async () => {
+    const h = setup();
+    running = h;
+    h.outcomes.push('refused');
+    h.outbox.notify('bad');
+    h.outbox.notify('good');
+    await flush();
+
+    expect(h.sent).toEqual(['bad', 'good']);
+    expect(h.sleeps).toHaveLength(0);
+  });
+
+  test('past the limit the oldest message is dropped and counted', async () => {
+    const h = setup();
+    running = h;
+    h.outcomes.push('failed');
+    for (let i = 0; i <= ALERT_QUEUE_LIMIT + 1; i++) h.outbox.notify(`m${i}`);
+    await flush();
+    expect(h.outbox.stats()).toEqual({ queued: ALERT_QUEUE_LIMIT, dropped: 2 });
+
+    await h.retry();
+    expect(h.sent[1]).toBe('m2');
+  });
+
+  test('at shutdown the loop ends, and undelivered messages are logged', async () => {
+    const h = setup();
+    h.outcomes.push('failed');
+    h.outbox.notify('lost');
+    await flush();
+    await h.stop();
+
+    expect(h.logLines.some((l) => l.includes('alerts left undelivered at shutdown'))).toBe(true);
+  });
+});
