@@ -33,18 +33,23 @@ const setup = () => {
     { write: (line: string) => logLines.push(line) },
   );
   const sent: string[] = [];
-  const outcomes: SendOutcome[] = [];
+  const outcomes: (SendOutcome | 'hang')[] = [];
   const timeouts: number[] = [];
+  const attemptTimers: AbortController[] = [];
   const outbox = createAlertOutbox({
     send: async (text) => {
       sent.push(text);
-      return outcomes.shift() ?? 'sent';
+      const outcome = outcomes.shift() ?? 'sent';
+      if (outcome === 'hang') return new Promise<SendOutcome>(() => {});
+      return outcome;
     },
     clock,
     logger,
     timeoutSignal: (ms) => {
       timeouts.push(ms);
-      return new AbortController().signal;
+      const timer = new AbortController();
+      attemptTimers.push(timer);
+      return timer.signal;
     },
   });
   const controller = new AbortController();
@@ -55,6 +60,11 @@ const setup = () => {
     outcomes,
     timeouts,
     sleeps,
+    signal: controller.signal,
+    timeOutAttempt: async () => {
+      attemptTimers.at(-1)?.abort();
+      await flush();
+    },
     logLines,
     advance: (ms: number) => {
       nowMs += ms;
@@ -140,6 +150,55 @@ describe('alert outbox', () => {
 
     await h.retry();
     expect(h.sent[1]).toBe('m2');
+  });
+
+  test('a send that never returns is given up when its attempt times out, and tried again', async () => {
+    const h = setup();
+    running = h;
+    h.outcomes.push('hang');
+    h.outbox.notify('stuck');
+    await flush();
+    expect(h.sleeps).toHaveLength(0);
+
+    await h.timeOutAttempt();
+    expect(h.sleeps.map((s) => s.ms)).toEqual([ALERT_RETRY_MS]);
+    await h.retry();
+    expect(h.sent).toEqual(['stuck', 'stuck']);
+    expect(h.outbox.stats().queued).toBe(0);
+  });
+
+  test('shutdown ends the loop even while a send never returns', async () => {
+    const h = setup();
+    h.outcomes.push('hang');
+    h.outbox.notify('stuck');
+    await flush();
+    await h.stop();
+
+    expect(h.logLines.some((l) => l.includes('alerts left undelivered at shutdown'))).toBe(true);
+  });
+
+  test('waiting for messages leaves no listener behind on the shutdown signal', async () => {
+    const h = setup();
+    running = h;
+    const added: unknown[] = [];
+    const add = h.signal.addEventListener.bind(h.signal);
+    const remove = h.signal.removeEventListener.bind(h.signal);
+    h.signal.addEventListener = ((type: string, listener: unknown, options?: unknown) => {
+      added.push(listener);
+      add(type as 'abort', listener as EventListener, options as AddEventListenerOptions);
+    }) as typeof h.signal.addEventListener;
+    h.signal.removeEventListener = ((type: string, listener: unknown) => {
+      const at = added.indexOf(listener);
+      if (at >= 0) added.splice(at, 1);
+      remove(type as 'abort', listener as EventListener);
+    }) as typeof h.signal.removeEventListener;
+    for (let i = 0; i < 20; i++) {
+      h.outbox.notify(`m${i}`);
+      await flush();
+    }
+
+    expect(h.sent).toHaveLength(20);
+    expect(added.length).toBeLessThanOrEqual(1);
   });
 
   test('at shutdown the loop ends, and undelivered messages are logged', async () => {

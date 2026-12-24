@@ -29,7 +29,9 @@ let activeTelegram: TelegramClient | null = null;
 const sendWithin = async (text: string, timeoutMs: number): Promise<void> => {
   if (activeTelegram === null) return;
   await Promise.race([
-    activeTelegram.sendMessage(text).catch((err: unknown) => {
+    // The signal lets the request give up Telegram's per-chat slot when the time is up; without it
+    // a hung send would hold the slot for grammy's 500 s and delay every alarm behind it.
+    activeTelegram.sendMessage(text, AbortSignal.timeout(timeoutMs)).catch((err: unknown) => {
       activeLogger?.warn({ err: redactApiKey(String(err)) }, 'telegram send failed');
     }),
     new Promise<void>((resolve) => setTimeout(resolve, timeoutMs).unref()),

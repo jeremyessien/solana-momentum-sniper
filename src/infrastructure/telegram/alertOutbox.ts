@@ -40,9 +40,30 @@ export const createAlertOutbox = (config: AlertOutboxConfig): AlertOutbox => {
 
   const waitForMessage = (signal: AbortSignal): Promise<void> =>
     new Promise<void>((resolve) => {
-      wake = resolve;
-      signal.addEventListener('abort', () => resolve(), { once: true });
+      const done = (): void => {
+        signal.removeEventListener('abort', done);
+        wake = undefined;
+        resolve();
+      };
+      wake = done;
+      signal.addEventListener('abort', done, { once: true });
     });
+
+  // The transport may not honour the abort (grammy's throttler can't cancel a queued job), so the
+  // loop stops waiting on its own once the attempt's time is up.
+  const sendWithin = async (text: string, attempt: AbortSignal): Promise<SendOutcome> => {
+    let stopWaiting = (): void => {};
+    const timedOut = new Promise<SendOutcome>((resolve) => {
+      const onAbort = (): void => resolve('failed');
+      attempt.addEventListener('abort', onAbort, { once: true });
+      stopWaiting = () => attempt.removeEventListener('abort', onAbort);
+    });
+    try {
+      return await Promise.race([config.send(text, attempt), timedOut]);
+    } finally {
+      stopWaiting();
+    }
+  };
 
   return {
     notify: (text) => {
@@ -58,11 +79,10 @@ export const createAlertOutbox = (config: AlertOutboxConfig): AlertOutbox => {
         const head = queue[0];
         if (head === undefined) {
           await waitForMessage(signal);
-          wake = undefined;
           continue;
         }
         const attempt = AbortSignal.any([signal, timeoutSignal(ALERT_ATTEMPT_TIMEOUT_MS)]);
-        const outcome = await config.send(withAge(head), attempt);
+        const outcome = await sendWithin(withAge(head), attempt);
         if (signal.aborted) break;
         if (outcome !== 'failed') {
           if (queue[0] === head) queue.shift();
