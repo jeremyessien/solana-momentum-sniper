@@ -22,9 +22,40 @@ import { createCurveStore } from '../infrastructure/store/curveStore.js';
 import type { LaunchConstants } from '../shared/launchConstants.js';
 import { err, ok, type Result } from '../shared/result.js';
 import { formatDailySummary, msUntilNextUtcMidnight } from './dailySummary.js';
-import { evaluateWatchdog, initialWatchdogState, type WatchdogState } from './watchdog.js';
+import {
+  evaluateWatchdog,
+  initialWatchdogState,
+  type Pause,
+  type WatchdogState,
+} from './watchdog.js';
 
 export const STATS_INTERVAL_MS = 10 * 60_000;
+// A watchdog tick this late means the process was paused, by sleep or a freeze. The monotonic clock
+// counts time asleep, so the gap shows in full.
+export const PAUSE_LATE_MS = 30_000;
+
+type Span = { readonly fromMs: number; readonly toMs: number };
+
+// Enough to cover any quiet stretch the watchdog still judges; an older one only shortens what
+// counts as paused, so an alarm can come early, never late.
+const MAX_PAUSES_KEPT = 100;
+
+// The parts of a span outside every cut, at least a second long. A cut that ends before it starts,
+// from a wall clock stepped back, cuts nothing.
+export const subtractSpans = (span: Span, cuts: readonly Span[]): Span[] => {
+  let parts = [span];
+  for (const cut of cuts) {
+    parts = parts.flatMap((part) => {
+      if (cut.toMs <= cut.fromMs || cut.toMs <= part.fromMs || cut.fromMs >= part.toMs) {
+        return [part];
+      }
+      const left = { fromMs: part.fromMs, toMs: Math.min(cut.fromMs, part.toMs) };
+      const right = { fromMs: Math.max(cut.toMs, part.fromMs), toMs: part.toMs };
+      return [left, right].filter((p) => p.toMs > p.fromMs);
+    });
+  }
+  return parts.filter((part) => part.toMs - part.fromMs >= 1_000);
+};
 export const WATCHDOG_INTERVAL_MS = 30_000;
 export const GLOBAL_READ_ATTEMPTS = 3;
 export const GLOBAL_RETRY_DELAY_MS = 2_000;
@@ -117,6 +148,14 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
   // A feed that drops again before it has stayed up keeps its outage's start, so a socket that
   // opens and closes straight away still counts as down and raises the alarm.
   let lastOutage: { readonly sinceMs: number; readonly restoredAtMs: number } | undefined;
+  // When the open feed_gaps row began, so a pause records only what that row doesn't cover.
+  let openGapFrom: Date | undefined;
+  // Outages closed since the last watchdog tick, so a pause row never repeats one.
+  let closedOutages: Span[] = [];
+  let pauses: Pause[] = [];
+  // The end of the latest pause, until the feed is heard, drops or is restored. The first drop after
+  // it, with nothing heard in between, was dead from the wake.
+  let unheardSinceWake: { readonly atMs: number; readonly at: Date } | undefined;
 
   const flaggedCurves = new Set<string>();
   let invariantViolations = 0;
@@ -162,6 +201,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
   const handleSubscriptionEvent = (event: ProgramSubscriptionEvent): void => {
     switch (event.type) {
       case 'notification':
+        unheardSinceWake = undefined;
         lastNotificationAtMs = clock.monotonicMs();
         watcher.observeSlot(event.slot);
         tracker.handleNotification({
@@ -206,13 +246,22 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         lastOutage !== undefined && nowMs - lastOutage.restoredAtMs < STABLE_CONNECTION_MS
           ? lastOutage.sinceMs
           : nowMs;
-      recordGap('feed dropped', () => store.recordFeedDropped('helius', at));
+      const wake = unheardSinceWake;
+      unheardSinceWake = undefined;
+      const from = wake !== undefined && nowMs - wake.atMs < PAUSE_LATE_MS ? wake.at : at;
+      openGapFrom = from;
+      recordGap('feed dropped', () => store.recordFeedDropped('helius', from));
     },
     onRestored: (at) => {
       if (heliusDownSinceMs !== undefined) {
         lastOutage = { sinceMs: heliusDownSinceMs, restoredAtMs: clock.monotonicMs() };
       }
       heliusDownSinceMs = undefined;
+      unheardSinceWake = undefined;
+      if (openGapFrom !== undefined) {
+        closedOutages.push({ fromMs: openGapFrom.getTime(), toMs: at.getTime() });
+      }
+      openGapFrom = undefined;
       recordGap('feed restored', () => store.recordFeedRestored('helius', at));
     },
     ...(deps.connectRpc === undefined ? {} : { connect: deps.connectRpc }),
@@ -313,22 +362,57 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
       });
   };
 
+  // A socket can outlive a sleep, or be found dead only after the wake, so the feed's own drop and
+  // restore would mark the sleep as live data in which nothing traded.
+  const recordPause = (pausedMs: number, nowMs: number): void => {
+    const nowAt = clock.now();
+    const covered = [...closedOutages];
+    if (openGapFrom !== undefined) covered.push({ fromMs: openGapFrom.getTime(), toMs: Infinity });
+    for (const part of subtractSpans(
+      { fromMs: nowAt.getTime() - pausedMs, toMs: nowAt.getTime() },
+      covered,
+    )) {
+      recordGap('pause', () =>
+        store.recordFeedPaused('helius', new Date(part.fromMs), new Date(part.toMs)),
+      );
+    }
+    unheardSinceWake = { atMs: nowMs, at: nowAt };
+    pauses = [...pauses, { endedAtMs: nowMs, lengthMs: pausedMs }].slice(-MAX_PAUSES_KEPT);
+    logger.warn({ pausedMs }, 'observer was paused');
+    const length =
+      pausedMs < 2 * 60_000
+        ? `${Math.round(pausedMs / 1_000)} s`
+        : `${Math.round(pausedMs / 60_000)} min`;
+    deps.notify(
+      `⚠️ the observer was paused for ${length}, most likely by the machine sleeping; that stretch is marked as a gap in the data`,
+    );
+  };
+
   let watchdog: WatchdogState = initialWatchdogState;
   const runWatchdog = async (): Promise<void> => {
+    let lastTickAtMs = clock.monotonicMs();
     while (!statsStop.signal.aborted) {
       try {
         await clock.sleep(WATCHDOG_INTERVAL_MS, { signal: statsStop.signal });
       } catch {
         return;
       }
+      const nowMs = clock.monotonicMs();
+      const sinceLastTickMs = nowMs - lastTickAtMs;
+      lastTickAtMs = nowMs;
+      if (sinceLastTickMs - WATCHDOG_INTERVAL_MS >= PAUSE_LATE_MS) {
+        recordPause(sinceLastTickMs, nowMs);
+      }
+      closedOutages = [];
       refreshPowerSource();
       const result = evaluateWatchdog(watchdog, {
-        nowMs: clock.monotonicMs(),
+        nowMs,
         startedAtMs,
         lastCreatedLaunchAtMs,
         lastNotificationAtMs,
         blocks: subscriptions.subscribed().length,
         heliusDownSinceMs,
+        pauses,
         onBatterySinceMs,
         ...heliusUsage(),
         dataErrors: tracker.stats().decodeFailures + invariantViolations,
