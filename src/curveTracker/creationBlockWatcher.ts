@@ -72,7 +72,10 @@ export const createCreationBlockWatcher = (
     }
   };
 
+  let started = false;
   const start = async (signal: AbortSignal): Promise<void> => {
+    if (started) throw new Error('creation block watcher already started');
+    started = true;
     await readSlot();
     while (!signal.aborted) {
       try {

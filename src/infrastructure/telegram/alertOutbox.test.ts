@@ -87,6 +87,18 @@ afterEach(async () => {
 });
 
 describe('alert outbox', () => {
+  test('a second start is refused, and the first keeps delivering', async () => {
+    const h = setup();
+    running = h;
+    await expect(h.outbox.start(new AbortController().signal)).rejects.toThrow(
+      'alert outbox already started',
+    );
+    h.outbox.notify('one');
+    await flush();
+
+    expect(h.sent).toEqual(['one']);
+  });
+
   test('a message goes out at once, each attempt with its own timeout', async () => {
     const h = setup();
     running = h;
