@@ -1,0 +1,632 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type Database from 'better-sqlite3';
+import { afterEach, describe, expect, test } from 'vitest';
+import { decodeBondingCurve } from '../../curveTracker/decodeBondingCurve.js';
+import { type BondingCurveState, classifyBondingCurve } from '../../shared/bondingCurveState.js';
+import type { CurveSnapshotObserved, CurveTrackingEnded } from '../../shared/curveTracking.js';
+import type { LaunchDetected } from '../../shared/launchDetected.js';
+import type { Clock } from '../clock/clock.js';
+import { createLogger } from '../logger/logger.js';
+import { createCurveStore, FLUSH_INTERVAL_MS, MAX_BATCH_ROWS } from './curveStore.js';
+import { openDatabase } from './openDatabase.js';
+
+type CurveFixture = { name: string; mint: string; curveAddress: string; dataBase64: string };
+
+const fixtures = JSON.parse(
+  readFileSync(
+    path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '../../../tests/fixtures/bonding-curve-accounts.json',
+    ),
+    'utf-8',
+  ),
+) as readonly CurveFixture[];
+
+const fixture = (name: string): CurveFixture => {
+  const found = fixtures.find((f) => f.name === name);
+  if (found === undefined) throw new Error(`missing fixture ${name}`);
+  return found;
+};
+
+const stateOf = (f: CurveFixture): BondingCurveState => {
+  const decoded = decodeBondingCurve(Buffer.from(f.dataBase64, 'base64'));
+  if (decoded.kind !== 'ok') throw new Error(`fixture ${f.name} does not decode`);
+  return decoded.value;
+};
+
+const T0 = 1_800_000_000_000;
+const I64_MAX = 2n ** 63n - 1n;
+
+const snapshotOf = (
+  f: CurveFixture,
+  slot: bigint,
+  overrides: Partial<CurveSnapshotObserved> = {},
+  state: Partial<BondingCurveState> = {},
+): CurveSnapshotObserved => ({
+  mint: f.mint,
+  curveAddress: f.curveAddress,
+  slot,
+  observedAt: new Date(T0 + 400),
+  source: 'notification',
+  state: { ...stateOf(f), ...state },
+  ...overrides,
+});
+
+const launchOf = (f: CurveFixture): LaunchDetected => ({
+  internalId: `id-${f.name}`,
+  mint: f.mint,
+  creatorWallet: '11111111111111111111111111111111',
+  detectedAt: new Date(T0),
+});
+
+const endedOf = (f: CurveFixture): CurveTrackingEnded => ({
+  mint: f.mint,
+  curveAddress: f.curveAddress,
+  reason: 'window_elapsed',
+  endedAt: new Date(T0 + 1_800_000),
+  snapshots: 42,
+  decodeFailures: 1,
+});
+
+const opened: Database.Database[] = [];
+afterEach(() => {
+  for (const db of opened.splice(0)) db.close();
+});
+
+const setup = () => {
+  const logLines: string[] = [];
+  const logger = createLogger(
+    { level: 'info', isDevelopment: false },
+    { write: (line: string) => logLines.push(line) },
+  );
+  const db = openDatabase({ path: ':memory:', logger });
+  opened.push(db);
+  let nowMs = T0;
+  const tickWaiters = new Set<() => void>();
+  const clock: Clock = {
+    now: () => new Date(nowMs),
+    monotonicMs: () => nowMs,
+    sleep: (ms, options) =>
+      new Promise<void>((resolve, reject) => {
+        if (ms !== FLUSH_INTERVAL_MS) throw new Error(`unexpected sleep ${ms}`);
+        tickWaiters.add(resolve);
+        options?.signal?.addEventListener(
+          'abort',
+          () => {
+            tickWaiters.delete(resolve);
+            reject(new Error('aborted'));
+          },
+          { once: true },
+        );
+      }),
+  };
+  const store = createCurveStore({ db, clock, logger });
+  return {
+    db,
+    store,
+    logLines,
+    tracked: (name: string): CurveFixture => {
+      const f = fixture(name);
+      store.recordLaunch(launchOf(f));
+      return f;
+    },
+    advance: (ms: number) => {
+      nowMs += ms;
+    },
+    tick: async () => {
+      const waiters = [...tickWaiters];
+      tickWaiters.clear();
+      for (const resolve of waiters) resolve();
+      await new Promise((resolve) => setImmediate(resolve));
+    },
+    count: (table: string): bigint =>
+      (db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: bigint }).n,
+    launchRow: (mint: string) => db.prepare('SELECT * FROM launches WHERE mint = ?').get(mint),
+  };
+};
+
+const started = () => {
+  const h = setup();
+  h.store.startSession();
+  return h;
+};
+
+const failInserts = (db: Database.Database) =>
+  db.exec(`CREATE TRIGGER fail_inserts BEFORE INSERT ON curve_snapshots
+           BEGIN SELECT RAISE(ABORT, 'disk on fire'); END`);
+const recoverInserts = (db: Database.Database) => db.exec('DROP TRIGGER fail_inserts');
+
+describe('sessions', () => {
+  test('a session closes with its reason, end time and what it wrote and refused', () => {
+    const h = started();
+    h.store.recordSnapshot(snapshotOf(h.tracked('standard_traded'), 1n));
+    h.store.recordSnapshot(snapshotOf(fixture('mayhem_live'), 1n));
+    h.advance(60_000);
+    h.store.endSession('shutdown');
+
+    expect(h.db.prepare('SELECT * FROM sessions').all()).toEqual([
+      {
+        id: 1n,
+        started_at_ms: BigInt(T0),
+        ended_at_ms: BigInt(T0 + 60_000),
+        end_reason: 'shutdown',
+        snapshots_written: 1n,
+        snapshots_dropped: 0n,
+        snapshots_refused: 1n,
+      },
+    ]);
+  });
+
+  test('a session cut short leaves no end time, so analysis can see the gap', () => {
+    const h = started();
+
+    expect(h.db.prepare('SELECT ended_at_ms FROM sessions').get()).toEqual({ ended_at_ms: null });
+  });
+
+  test('writing before a session is started is refused', () => {
+    const h = setup();
+
+    expect(() => h.store.recordLaunch(launchOf(fixture('standard_traded')))).toThrow(
+      'no session started',
+    );
+  });
+
+  test('a second session on the same store is refused', () => {
+    const h = started();
+
+    expect(() => h.store.startSession()).toThrow('already started');
+  });
+
+  test('ending the session writes snapshots still in the buffer', () => {
+    const h = started();
+    h.store.recordSnapshot(snapshotOf(h.tracked('standard_traded'), 1n));
+    h.store.endSession('shutdown');
+
+    expect(h.count('curve_snapshots')).toBe(1n);
+  });
+
+  test('ending the session retries a failing write once more, then records the loss', () => {
+    const h = started();
+    const f = h.tracked('standard_traded');
+    failInserts(h.db);
+    h.store.recordSnapshot(snapshotOf(f, 1n));
+    h.store.endSession('shutdown');
+
+    expect(h.db.prepare('SELECT snapshots_dropped FROM sessions').get()).toEqual({
+      snapshots_dropped: 1n,
+    });
+    expect(h.store.stats().buffered).toBe(0);
+  });
+});
+
+describe('snapshots', () => {
+  const sources = ['notification', 'initial_read', 'backfill'] as const;
+
+  test('every fixture curve reads back with the exact same values and source', () => {
+    const h = started();
+    fixtures.forEach((f, index) => {
+      h.store.recordLaunch(launchOf(f));
+      h.store.recordSnapshot(
+        snapshotOf(f, 7n, {
+          source: sources[index % 3] ?? 'notification',
+          observedAt: new Date(T0 + index),
+        }),
+      );
+    });
+    h.store.flush();
+
+    fixtures.forEach((f, index) => {
+      const state = stateOf(f);
+      expect(
+        h.db
+          .prepare(
+            `SELECT s.slot, s.observed_at_ms, s.source, s.virtual_token_reserves,
+                    s.virtual_quote_reserves, s.real_token_reserves, s.real_quote_reserves,
+                    s.token_total_supply, s.complete
+               FROM curve_snapshots s JOIN launches l ON l.id = s.launch_id WHERE l.mint = ?`,
+          )
+          .get(f.mint),
+      ).toEqual({
+        slot: 7n,
+        observed_at_ms: BigInt(T0 + index),
+        source: sources[index % 3],
+        virtual_token_reserves: state.virtualTokenReserves,
+        virtual_quote_reserves: state.virtualQuoteReserves,
+        real_token_reserves: state.realTokenReserves,
+        real_quote_reserves: state.realQuoteReserves,
+        token_total_supply: state.tokenTotalSupply,
+        complete: state.complete ? 1n : 0n,
+      });
+    });
+  });
+
+  test('the largest value SQLite can hold survives the round trip in every column', () => {
+    const h = started();
+    const f = h.tracked('standard_traded');
+    h.store.recordSnapshot(
+      snapshotOf(
+        f,
+        I64_MAX,
+        {},
+        {
+          virtualTokenReserves: I64_MAX,
+          virtualQuoteReserves: I64_MAX,
+          realTokenReserves: I64_MAX,
+          realQuoteReserves: I64_MAX,
+          tokenTotalSupply: I64_MAX,
+        },
+      ),
+    );
+    h.store.flush();
+
+    expect(
+      h.db
+        .prepare(
+          `SELECT slot, virtual_token_reserves, virtual_quote_reserves, real_token_reserves,
+                  real_quote_reserves, token_total_supply FROM curve_snapshots`,
+        )
+        .raw()
+        .get(),
+    ).toEqual([I64_MAX, I64_MAX, I64_MAX, I64_MAX, I64_MAX, I64_MAX]);
+  });
+
+  const unstorable: readonly [
+    string,
+    Partial<CurveSnapshotObserved>,
+    Partial<BondingCurveState>,
+  ][] = [
+    ['a slot', { slot: I64_MAX + 1n }, {}],
+    ['virtual token reserves', {}, { virtualTokenReserves: I64_MAX + 1n }],
+    ['virtual quote reserves', {}, { virtualQuoteReserves: I64_MAX + 1n }],
+    ['real token reserves', {}, { realTokenReserves: I64_MAX + 1n }],
+    ['real quote reserves', {}, { realQuoteReserves: I64_MAX + 1n }],
+    ['token total supply', {}, { tokenTotalSupply: I64_MAX + 1n }],
+    ['a negative reserve', {}, { realTokenReserves: -1n }],
+    ['an invalid time', { observedAt: new Date(Number.NaN) }, {}],
+  ];
+
+  test.each(
+    unstorable,
+  )('%s that cannot be stored is refused, and good rows still go in', (_, overrides, state) => {
+    const h = started();
+    const f = h.tracked('standard_traded');
+    h.store.recordSnapshot(snapshotOf(f, 1n));
+    h.store.recordSnapshot(snapshotOf(f, 2n, overrides, state));
+    h.store.recordSnapshot(snapshotOf(f, 3n));
+    h.store.flush();
+
+    expect(h.count('curve_snapshots')).toBe(2n);
+    expect(h.store.stats()).toMatchObject({
+      snapshotsRefused: 1,
+      snapshotsWritten: 2,
+      snapshotsDropped: 0,
+    });
+  });
+
+  test('a snapshot for a mint with no launch row is refused and counted', () => {
+    const h = started();
+    h.store.recordSnapshot(snapshotOf(fixture('standard_traded'), 1n));
+    h.store.flush();
+
+    expect(h.count('curve_snapshots')).toBe(0n);
+    expect(h.store.stats().snapshotsRefused).toBe(1);
+  });
+
+  test('the same slot twice is stored once, without failing the rest of the batch', () => {
+    const h = started();
+    const f = h.tracked('standard_traded');
+    h.store.recordSnapshot(snapshotOf(f, 5n));
+    h.store.flush();
+    h.store.recordSnapshot(snapshotOf(f, 5n, { source: 'backfill' }));
+    h.store.recordSnapshot(snapshotOf(f, 6n));
+    h.store.flush();
+
+    expect(h.count('curve_snapshots')).toBe(2n);
+    expect(h.store.stats()).toMatchObject({
+      snapshotsWritten: 2,
+      buffered: 0,
+      snapshotsDropped: 0,
+    });
+  });
+
+  test('a full batch is written straight away, without waiting for the timer', () => {
+    const h = started();
+    const f = h.tracked('standard_traded');
+    for (let slot = 1; slot < MAX_BATCH_ROWS; slot += 1) {
+      h.store.recordSnapshot(snapshotOf(f, BigInt(slot)));
+    }
+    expect(h.count('curve_snapshots')).toBe(0n);
+
+    h.store.recordSnapshot(snapshotOf(f, BigInt(MAX_BATCH_ROWS)));
+
+    expect(h.count('curve_snapshots')).toBe(BigInt(MAX_BATCH_ROWS));
+    expect(h.store.stats().buffered).toBe(0);
+  });
+
+  test('after a failed full batch, the retry waits for the timer instead of the next row', () => {
+    const h = started();
+    const f = h.tracked('standard_traded');
+    failInserts(h.db);
+    for (let slot = 1; slot <= MAX_BATCH_ROWS + 10; slot += 1) {
+      h.store.recordSnapshot(snapshotOf(f, BigInt(slot)));
+    }
+    expect(h.store.stats()).toMatchObject({ buffered: MAX_BATCH_ROWS + 10, snapshotsDropped: 0 });
+
+    recoverInserts(h.db);
+    h.store.flush();
+
+    expect(h.count('curve_snapshots')).toBe(BigInt(MAX_BATCH_ROWS + 10));
+  });
+
+  test('the timer writes what is buffered every second, and once more on shutdown', async () => {
+    const h = started();
+    const f = h.tracked('standard_traded');
+    const controller = new AbortController();
+    const running = h.store.start(controller.signal);
+
+    h.store.recordSnapshot(snapshotOf(f, 1n));
+    await h.tick();
+    expect(h.count('curve_snapshots')).toBe(1n);
+
+    h.store.recordSnapshot(snapshotOf(f, 2n));
+    controller.abort();
+    await running;
+    expect(h.count('curve_snapshots')).toBe(2n);
+  });
+
+  test('a failed write is kept and retried on the next flush', () => {
+    const h = started();
+    failInserts(h.db);
+    h.store.recordSnapshot(snapshotOf(h.tracked('standard_traded'), 1n));
+    h.store.flush();
+    expect(h.store.stats()).toMatchObject({ buffered: 1, snapshotsWritten: 0 });
+
+    recoverInserts(h.db);
+    h.store.flush();
+
+    expect(h.count('curve_snapshots')).toBe(1n);
+    expect(h.store.stats()).toMatchObject({
+      buffered: 0,
+      snapshotsWritten: 1,
+      snapshotsDropped: 0,
+    });
+  });
+
+  test('a batch that fails twice is dropped, counted and logged', () => {
+    const h = started();
+    const f = h.tracked('standard_traded');
+    failInserts(h.db);
+    h.store.recordSnapshot(snapshotOf(f, 1n));
+    h.store.recordSnapshot(snapshotOf(f, 2n));
+    h.store.flush();
+    h.store.flush();
+
+    expect(h.store.stats()).toMatchObject({ buffered: 0, snapshotsDropped: 2 });
+    expect(h.logLines.some((line) => line.includes('dropped'))).toBe(true);
+  });
+
+  test.each(['a success', 'a drop'])('the retry allowance starts over after %s', (before) => {
+    const h = started();
+    const f = h.tracked('standard_traded');
+    failInserts(h.db);
+    h.store.recordSnapshot(snapshotOf(f, 1n));
+    h.store.flush();
+    if (before === 'a success') {
+      recoverInserts(h.db);
+      h.store.flush();
+    } else {
+      h.store.flush();
+      recoverInserts(h.db);
+    }
+    const droppedBefore = h.store.stats().snapshotsDropped;
+    failInserts(h.db);
+    h.store.recordSnapshot(snapshotOf(f, 9n));
+    h.store.flush();
+
+    expect(h.store.stats()).toMatchObject({ buffered: 1, snapshotsDropped: droppedBefore });
+  });
+
+  test('a batch that fails is written whole or not at all', () => {
+    const h = started();
+    const f = h.tracked('standard_traded');
+    h.db.exec(`CREATE TRIGGER fail_second BEFORE INSERT ON curve_snapshots WHEN NEW.slot = 2
+               BEGIN SELECT RAISE(ABORT, 'second row'); END`);
+    h.store.recordSnapshot(snapshotOf(f, 1n));
+    h.store.recordSnapshot(snapshotOf(f, 2n));
+    h.store.flush();
+
+    expect(h.count('curve_snapshots')).toBe(0n);
+  });
+});
+
+describe('launches', () => {
+  const names = ['standard_traded', 'mayhem_live', 'non_sol_quote_live'];
+
+  test('a launch row gets its curve, class and quote mint when its first snapshot is stored', () => {
+    const h = started();
+    for (const name of names) h.store.recordSnapshot(snapshotOf(h.tracked(name), 1n));
+    expect(h.launchRow(fixture('mayhem_live').mint)).toMatchObject({ curve_class: null });
+    h.store.flush();
+
+    for (const name of names) {
+      const f = fixture(name);
+      expect(h.launchRow(f.mint)).toMatchObject({
+        internal_id: `id-${name}`,
+        session_id: 1n,
+        curve_address: f.curveAddress,
+        curve_class: classifyBondingCurve(stateOf(f)),
+        quote_mint: stateOf(f).quoteMint,
+      });
+    }
+  });
+
+  test('if the batch with the first snapshot fails, the description is retried with it', () => {
+    const h = started();
+    const f = h.tracked('mayhem_live');
+    failInserts(h.db);
+    h.store.recordSnapshot(snapshotOf(f, 1n));
+    h.store.flush();
+    expect(h.launchRow(f.mint)).toMatchObject({ curve_class: null });
+
+    recoverInserts(h.db);
+    h.store.flush();
+
+    expect(h.launchRow(f.mint)).toMatchObject({ curve_class: 'mayhem' });
+  });
+
+  test('if the commit itself fails, the description is retried with the batch', () => {
+    const h = started();
+    const f = h.tracked('mayhem_live');
+    // A deferred foreign key is only checked at COMMIT, after every statement has run.
+    h.db.exec(`
+      CREATE TABLE commit_parent (id INTEGER PRIMARY KEY);
+      CREATE TABLE commit_child (parent_id INTEGER REFERENCES commit_parent (id) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TRIGGER fail_at_commit AFTER INSERT ON curve_snapshots BEGIN INSERT INTO commit_child VALUES (1); END;
+    `);
+    h.store.recordSnapshot(snapshotOf(f, 1n));
+    h.store.flush();
+    expect(h.launchRow(f.mint)).toMatchObject({ curve_class: null });
+
+    h.db.exec('DROP TRIGGER fail_at_commit');
+    h.store.flush();
+
+    expect(h.launchRow(f.mint)).toMatchObject({ curve_class: 'mayhem' });
+  });
+
+  test('a launch is described once, not on every batch', () => {
+    const h = started();
+    const f = h.tracked('standard_traded');
+    h.store.recordSnapshot(snapshotOf(f, 1n));
+    h.store.flush();
+    h.db.prepare("UPDATE launches SET curve_class = 'mayhem'").run();
+    h.store.recordSnapshot(snapshotOf(f, 2n));
+    h.store.flush();
+
+    expect(h.launchRow(f.mint)).toMatchObject({ curve_class: 'mayhem' });
+  });
+
+  test('the same launch reported twice keeps the first row', () => {
+    const h = started();
+    const f = fixture('standard_traded');
+    h.store.recordLaunch(launchOf(f));
+    h.store.recordLaunch({ ...launchOf(f), internalId: 'second' });
+
+    expect(h.db.prepare('SELECT internal_id FROM launches').all()).toEqual([
+      { internal_id: 'id-standard_traded' },
+    ]);
+  });
+
+  test('tracking end fills in the outcome', () => {
+    const h = started();
+    const f = h.tracked('standard_traded');
+    h.store.recordTrackingEnded(endedOf(f));
+
+    expect(h.launchRow(f.mint)).toMatchObject({
+      curve_address: f.curveAddress,
+      ended_at_ms: BigInt(T0 + 1_800_000),
+      end_reason: 'window_elapsed',
+      snapshots_emitted: 42n,
+      decode_failures: 1n,
+    });
+  });
+
+  test('once tracking ends the coin is let go, and a late snapshot is refused', () => {
+    const h = started();
+    const f = h.tracked('standard_traded');
+    h.store.recordSnapshot(snapshotOf(f, 1n));
+    h.store.recordTrackingEnded(endedOf(f));
+    h.store.recordSnapshot(snapshotOf(f, 2n));
+    h.store.flush();
+
+    expect(h.count('curve_snapshots')).toBe(1n);
+    expect(h.store.stats().snapshotsRefused).toBe(1);
+  });
+});
+
+describe('migrations and feed gaps', () => {
+  test('a migration is stored once even if PumpPortal repeats it', () => {
+    const h = started();
+    const migration = { mint: 'M', signature: 'S', reportedAt: new Date(T0 + 500) };
+    h.store.recordMigration(migration);
+    h.store.recordMigration(migration);
+
+    expect(
+      h.db.prepare('SELECT mint, signature, reported_at_ms FROM pump_migrations').all(),
+    ).toEqual([{ mint: 'M', signature: 'S', reported_at_ms: BigInt(T0 + 500) }]);
+  });
+
+  test('a gap is opened on drop and closed on restore, per feed', () => {
+    const h = started();
+    h.store.recordFeedDropped('helius', new Date(T0 + 1_000));
+    h.store.recordFeedDropped('pumpportal', new Date(T0 + 2_000));
+    h.store.recordFeedRestored('helius', new Date(T0 + 3_500));
+
+    expect(
+      h.db.prepare('SELECT session_id, feed, dropped_at_ms, restored_at_ms FROM feed_gaps').all(),
+    ).toEqual([
+      {
+        session_id: 1n,
+        feed: 'helius',
+        dropped_at_ms: BigInt(T0 + 1_000),
+        restored_at_ms: BigInt(T0 + 3_500),
+      },
+      {
+        session_id: 1n,
+        feed: 'pumpportal',
+        dropped_at_ms: BigInt(T0 + 2_000),
+        restored_at_ms: null,
+      },
+    ]);
+  });
+
+  test('a restore only closes the open gap, not earlier ones', () => {
+    const h = started();
+    h.store.recordFeedDropped('helius', new Date(T0 + 1_000));
+    h.store.recordFeedRestored('helius', new Date(T0 + 2_000));
+    h.store.recordFeedDropped('helius', new Date(T0 + 5_000));
+    h.store.recordFeedRestored('helius', new Date(T0 + 6_000));
+
+    expect(h.db.prepare('SELECT restored_at_ms FROM feed_gaps ORDER BY id').all()).toEqual([
+      { restored_at_ms: BigInt(T0 + 2_000) },
+      { restored_at_ms: BigInt(T0 + 6_000) },
+    ]);
+  });
+});
+
+describe('period counts', () => {
+  test('counts launches by class, migrations and downtime inside the period only', () => {
+    const h = started();
+    const day = (ms: number) => new Date(T0 + ms);
+    h.store.recordSnapshot(snapshotOf(h.tracked('standard_traded'), 1n));
+    h.store.recordSnapshot(snapshotOf(h.tracked('mayhem_live'), 1n));
+    h.store.recordLaunch({ ...launchOf(fixture('mayhem_migrated')), detectedAt: day(-1) });
+    h.store.recordLaunch(launchOf(fixture('non_sol_quote_live')));
+    h.store.flush();
+    h.store.recordTrackingEnded({
+      ...endedOf(fixture('mayhem_live')),
+      reason: 'migrated',
+      endedAt: day(500),
+    });
+    h.store.recordMigration({ mint: 'A', signature: 'S1', reportedAt: day(-1) });
+    h.store.recordMigration({ mint: 'B', signature: 'S2', reportedAt: day(0) });
+    h.store.recordMigration({ mint: 'C', signature: 'S3', reportedAt: day(9_999) });
+    h.store.recordMigration({ mint: 'D', signature: 'S4', reportedAt: day(10_000) });
+    h.store.recordFeedDropped('helius', day(-1_000));
+    h.store.recordFeedRestored('helius', day(2_000));
+    h.store.recordFeedDropped('helius', day(9_000));
+    h.store.recordFeedDropped('pumpportal', day(3_000));
+    h.store.recordFeedRestored('pumpportal', day(4_000));
+
+    expect(h.store.countPeriod(day(0), day(10_000))).toEqual({
+      launchesByClass: { standard: 1, mayhem: 1, unknown: 1 },
+      migratedWhileTracked: 1,
+      migrationsReported: 2,
+      gaps: [
+        { feed: 'helius', count: 2, downMs: 3_000 },
+        { feed: 'pumpportal', count: 1, downMs: 1_000 },
+      ],
+    });
+  });
+});

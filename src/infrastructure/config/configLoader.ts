@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { err, ok, type Result } from '../../shared/result.js';
 
 const ConfigSchema = z.object({
+  NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
   DATABASE_PATH: z.string().min(1).default('./data/moonscout.db'),
   HELIUS_API_KEY: z.string().min(1, 'HELIUS_API_KEY is required'),
@@ -10,11 +11,8 @@ const ConfigSchema = z.object({
     .string()
     .min(1, 'TELEGRAM_USER_ID_WHITELIST is required')
     .transform((raw, ctx) => {
-      const ids = raw
-        .split(',')
-        .map((part) => part.trim())
-        .filter(Boolean);
-      if (ids.length === 0) {
+      const slots = raw.split(',').map((part) => part.trim());
+      if (slots.every((slot) => slot === '')) {
         ctx.addIssue({
           code: 'custom',
           message: 'must contain at least one user ID',
@@ -22,12 +20,13 @@ const ConfigSchema = z.object({
         return z.NEVER;
       }
       const parsed: number[] = [];
-      for (const id of ids) {
-        const n = Number(id);
-        if (!Number.isInteger(n) || n <= 0) {
+      for (const [index, id] of slots.entries()) {
+        if (id === '') continue;
+        const n = /^[1-9][0-9]*$/.test(id) ? Number(id) : Number.NaN;
+        if (!Number.isSafeInteger(n) || n <= 0) {
           ctx.addIssue({
             code: 'custom',
-            message: `'${id}' is not a positive integer`,
+            message: `entry ${index + 1} is not a positive whole number`,
           });
           return z.NEVER;
         }

@@ -1,0 +1,10 @@
+{
+  "name": "mayhem_above_launch",
+  "mint": "FnxCiNm4JFkyVWv6XbVFVRH4uCuay8mDcWLKpzdbSX3",
+  "curveAddress": "6R1cFP6hB6y7PswLy6Vz7ttLdXgpwnKbLpVnt9aPgXcv",
+  "owner": "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+  "slot": 485177415,
+  "capturedAt": "2026-12-23T23:13:27.515Z",
+  "dataBase64": "F7f4N2DYrGApyFzkVTcFAETu2QQAAAAAKTBKmMQ4BAADAAAAAAAAAACAxqR+jQMAAJ0UUpDV92gWPBfIfJnXrklX2EadmdzKVnDCxQ8EZ38vAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACsI/wGAAAAAAAAAAAAAAAAAAAAAAAAAB8o6xwAAAAAnRRSkNX3aBY8F8h8mdeuSVfYRp2Z3MpWcMLFDwRnfy8=",
+  "reference": "Mayhem coin whose real token reserves exceed the 793.1M launch amount after the Mayhem agent (Gygj9QQb) sold vault tokens into the curve; captured with getAccountInfo at confirmed commitment during the #45 live-run investigation"
+}
