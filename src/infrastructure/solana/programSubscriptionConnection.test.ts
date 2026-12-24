@@ -638,6 +638,22 @@ describe('reconnecting', () => {
     await harness.stop();
   });
 
+  test('each socket that opens is counted, and one that never opens is not', async () => {
+    const harness = setup();
+    await openWith(harness, BLOCK_A);
+    harness.socket(0).emit({ type: 'close' });
+    await flush();
+    await flush();
+    harness.socket(1).emit({ type: 'error', error: new Error('boom') });
+    await flush();
+    await flush();
+    harness.socket(2).emit({ type: 'open' });
+    await flush();
+
+    expect(harness.connection.socketsOpened()).toBe(2);
+    await harness.stop();
+  });
+
   test('backoff stops growing at 10 seconds', async () => {
     const harness = setup();
     for (let i = 0; i < 6; i += 1) {

@@ -557,6 +557,44 @@ describe('feed gaps', () => {
     ]);
   });
 
+  test('a feed that drops each time soon after it opens still raises the down alarm', async () => {
+    const h = setup();
+    await settle();
+    for (const backoffMs of [1_000, 2_000, 4_000, 8_000, ...Array<number>(13).fill(10_000)]) {
+      h.rpcSockets.at(-1)?.close();
+      await settle();
+      h.advance(backoffMs);
+      await h.release(backoffMs);
+      await settle();
+    }
+    h.rpcSockets.at(-1)?.close();
+    await settle();
+    await h.release(WATCHDOG_INTERVAL_MS);
+    await h.stop();
+
+    expect(h.notified.filter((m) => m.includes('connection down'))).toEqual([
+      '🚨 Helius connection down for 2 min',
+    ]);
+  });
+
+  test('a feed that stayed up 30 s starts a new outage when it drops again', async () => {
+    const h = setup();
+    await settle();
+    // Each check falls while the feed is down, a minute after it last came back.
+    for (let i = 0; i < 4; i++) {
+      h.rpcSockets.at(-1)?.close();
+      await settle();
+      await h.release(WATCHDOG_INTERVAL_MS);
+      h.advance(1_000);
+      await h.release(1_000);
+      await settle();
+      h.advance(60_000);
+    }
+    await h.stop();
+
+    expect(h.notified.filter((m) => m.includes('connection down'))).toEqual([]);
+  });
+
   test('each daily summary counts only the Helius calls of its own day', async () => {
     const h = setup();
     await settle();
@@ -569,8 +607,9 @@ describe('feed gaps', () => {
     await h.stop();
 
     expect(h.notified).toHaveLength(2);
-    expect(h.notified[0]).toContain('MB streamed and 1 call,');
-    expect(h.notified[1]).toContain('MB streamed and 0 calls,');
+    // The first day has the slot read and the socket opened at start.
+    expect(h.notified[0]).toContain('MB streamed and 2 calls or connections,');
+    expect(h.notified[1]).toContain('MB streamed and 0 calls or connections,');
   });
 
   test('at midnight UTC the day is summarised through notify', async () => {
@@ -588,7 +627,7 @@ describe('feed gaps', () => {
     expect(h.notified[0]).toContain('📊 Daily summary, 2026-12-24T00:00 to 2026-12-25T00:00 UTC');
     expect(h.notified[0]).toContain('Launches: 2 (created 1, late 1)');
     expect(h.notified[0]).toContain('Snapshots: 2 written, 0 dropped, 0 refused');
-    expect(h.notified[0]).toContain('MB streamed and 1 call,');
+    expect(h.notified[0]).toContain('MB streamed and 2 calls or connections,');
   });
 
   test('the next summary covers only the next day', async () => {

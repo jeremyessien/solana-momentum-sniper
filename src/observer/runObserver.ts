@@ -16,6 +16,7 @@ import {
   type ConnectRpcSocket,
   createProgramSubscriptionConnection,
   type ProgramSubscriptionEvent,
+  STABLE_CONNECTION_MS,
 } from '../infrastructure/solana/programSubscriptionConnection.js';
 import { createCurveStore } from '../infrastructure/store/curveStore.js';
 import type { LaunchConstants } from '../shared/launchConstants.js';
@@ -113,6 +114,9 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
   let lastCreatedLaunchAtMs: number | undefined;
   let lastNotificationAtMs: number | undefined;
   let heliusDownSinceMs: number | undefined;
+  // A feed that drops again before it has stayed up keeps its outage's start, so a socket that
+  // opens and closes straight away still counts as down and raises the alarm.
+  let lastOutage: { readonly sinceMs: number; readonly restoredAtMs: number } | undefined;
 
   const flaggedCurves = new Set<string>();
   let invariantViolations = 0;
@@ -137,7 +141,10 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     heliusCalls += 1;
     return deps.fetchSlot();
   };
-  const heliusUsage = () => ({ heliusBytes: subscriptions.bytesReceived(), heliusCalls });
+  const heliusUsage = () => ({
+    heliusBytes: subscriptions.bytesReceived(),
+    heliusCalls: heliusCalls + subscriptions.socketsOpened(),
+  });
   const checkSnapshot = (event: Extract<CurveTrackerEvent, { type: 'snapshot' }>): void => {
     const { snapshot } = event;
     const reserve = checkReserveInvariant(snapshot.state, constants.value);
@@ -194,10 +201,17 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
     paramsFor: creationBlockSubscription,
     onEvent: handleSubscriptionEvent,
     onDropped: (at) => {
-      heliusDownSinceMs = clock.monotonicMs();
+      const nowMs = clock.monotonicMs();
+      heliusDownSinceMs =
+        lastOutage !== undefined && nowMs - lastOutage.restoredAtMs < STABLE_CONNECTION_MS
+          ? lastOutage.sinceMs
+          : nowMs;
       recordGap('feed dropped', () => store.recordFeedDropped('helius', at));
     },
     onRestored: (at) => {
+      if (heliusDownSinceMs !== undefined) {
+        lastOutage = { sinceMs: heliusDownSinceMs, restoredAtMs: clock.monotonicMs() };
+      }
       heliusDownSinceMs = undefined;
       recordGap('feed restored', () => store.recordFeedRestored('helius', at));
     },
@@ -253,6 +267,7 @@ export const runObserver = async (deps: ObserverDeps): Promise<ObserverOutcome> 
         refusedSubscriptions,
         gapWriteFailures,
         failedUnsubscribes: subscriptions.failedUnsubscribes(),
+        socketsOpened: subscriptions.socketsOpened(),
         unansweredRequestDrops: subscriptions.unansweredRequestDrops(),
       },
       'observer stats',

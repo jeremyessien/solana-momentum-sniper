@@ -2,10 +2,11 @@ import type { Clock } from '../clock/clock.js';
 import type { Logger } from '../logger/logger.js';
 
 const INITIAL_BACKOFF_MS = 1_000;
-// Each failed attempt already takes up to 15 s to time out, and opening a socket costs one Helius
-// credit, so 10 s keeps retries to a few a minute while noticing a restored network within ~25 s.
+// A refused attempt fails at once and a silent one within OPEN_TIMEOUT_MS, so at 10 s retries stay
+// at six a minute or fewer and a restored network is noticed within ~25 s. Each socket opened costs
+// one Helius credit; they are counted towards the budget alarm.
 const MAX_BACKOFF_MS = 10_000;
-const STABLE_CONNECTION_MS = 30_000;
+export const STABLE_CONNECTION_MS = 30_000;
 const OPEN_TIMEOUT_MS = 15_000;
 const HEARTBEAT_INTERVAL_MS = 30_000;
 // The socket is replaced after this long with no frame at all once a heartbeat is out. Any frame
@@ -69,6 +70,8 @@ export type ProgramSubscriptionConnection = {
   readonly bytesReceived: () => number;
   readonly subscribed: () => readonly bigint[];
   readonly failedUnsubscribes: () => number;
+  // Helius charges a credit for each socket opened.
+  readonly socketsOpened: () => number;
   readonly unansweredRequestDrops: () => number;
 };
 
@@ -144,6 +147,7 @@ export const createProgramSubscriptionConnection = (
   let nextRequestId = 1;
   let bytes = 0;
   let failedUnsubscribes = 0;
+  let socketsOpened = 0;
   let unansweredRequestDrops = 0;
 
   // One request per key at a time, so an old reply can never be mistaken for a newer attempt.
@@ -349,6 +353,7 @@ export const createProgramSubscriptionConnection = (
       const listener: RpcSocketListener = (event) => {
         switch (event.type) {
           case 'open': {
+            socketsOpened += 1;
             openedAtMs = clock.monotonicMs();
             lastHeartbeatSentMs = openedAtMs;
             live = current;
@@ -484,6 +489,7 @@ export const createProgramSubscriptionConnection = (
     },
     bytesReceived: () => bytes,
     failedUnsubscribes: () => failedUnsubscribes,
+    socketsOpened: () => socketsOpened,
     unansweredRequestDrops: () => unansweredRequestDrops,
     subscribed: () => [...wanted],
   };
