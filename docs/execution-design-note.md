@@ -1,0 +1,117 @@
+# Execution: design note
+
+This covers the executor, the part that turns a swap order into a fill. It is being built in slices. The first one (issue #111) fills orders on paper from live quotes and holds no key.
+
+## What it does
+
+The executor is a separate command, not part of the observer. It is handed a file of orders, each one saying "sell this much of token A for token B, and expect between this much and that much back". For every order it asks the aggregator what the swap would pay right now, checks the answer against the order, and records the fill.
+
+It knows nothing about why an order exists. Whatever decides to trade writes the order file; the executor only places orders, and only once each.
+
+```
+node dist/executor.js --init          # make the orders database, once
+node dist/executor.js <order file>    # fill the orders in the file
+```
+
+```json
+{
+  "orders": [
+    {
+      "id": "example:1",
+      "sell": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "buy": "So11111111111111111111111111111111111111112",
+      "sellAmount": "11000000",
+      "minBuyAmount": "180000000",
+      "maxBuyAmount": "187000000",
+      "maxSlippageBps": 50
+    }
+  ]
+}
+```
+
+Amounts are whole numbers in the token's smallest unit, written as strings so nothing is rounded on the way in. A file holds at most twenty orders.
+
+Stdout carries exactly one JSON document: `{"results": [...]}` with one entry per order, `{"database": "...", "status": "ready"}` after `--init`, or `{"error": [...]}` when nothing was attempted or the run stopped on an error nobody expected. Logs go to stderr.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | every order is filled |
+| 20 | at least one order is not filled; every order still has a result |
+| 21 | nothing was attempted: bad arguments, settings or order file, no usable database, or another run in progress |
+| 22 | stopped on an error nobody expected, or left before it could report; stdout may then be empty |
+| anything else | the run crashed or was killed, and stdout is not a report (Node's own code for a crash is 1) |
+
+The codes skip the low numbers on purpose. Node exits with 1 when it crashes, so 1 could never safely mean "every order has a result". For the same reason the code starts at 22 and becomes 0 or 20 only once the report is written, so no way of leaving early can look like success. SIGINT, SIGTERM and SIGHUP stop a run in an orderly way: no more prices are asked for and every order still gets a result. Handling SIGHUP takes nothing away from `nohup`: Node puts SIGHUP back to its default when it starts, so a Node program under `nohup` dies on a hangup anyway (measured on Node 24: exit 129 with nothing on stdout). With the handler a closed terminal ends the run in the same orderly way: the exit code is right, and the report is written when stdout leads somewhere other than that terminal. Logs go through `process.stderr` with its write errors ignored. A log stream of pino's own on the same descriptor retried a failed write for ever as the process ended, so a run whose terminal had gone never finished.
+
+Settings come from the environment:
+
+- `EXECUTOR_DATABASE_PATH`: an absolute path to the orders database, written plainly: no space at either end, no trailing or doubled slash, no `.` or `..` parts.
+- `EXECUTOR_MAX_SELL_AMOUNTS`: the tokens orders may name, each with the most one order may sell of it in the token's smallest unit, as `<mint>=<amount>,<mint>=<amount>`. At least two tokens. There is no default.
+- `EXECUTOR_MAX_PRICE_IMPACT_BPS`: optional, default 100.
+- `JUPITER_API_BASE_URL`: optional; the bare https address of the quote service.
+- `LOG_LEVEL`: optional.
+
+It is started without the observer's env file, because it needs none of the observer's keys.
+
+## Why a separate command
+
+Three shapes were on the table.
+
+Keeping everything in private scripts would have been quickest, but nothing there goes through this repo's tests and review, and signing would later need a second language's Solana libraries.
+
+Putting it inside the observer would mean one process, but the observer runs all day with a socket open to the network. When a wallet key arrives it should not live in that process.
+
+A short-lived command gets a key that is in memory only for the length of one run (about a minute for a full file of twenty orders, a few minutes if every request times out), a contract that is one small JSON file, and no dependency on the observer being up. It needs `fetch`, a clock and a small store.
+
+It uses no event bus. That departs from the architecture document, which describes a paper executor that subscribes to strategy decisions and emits the same events as the real one. Nothing subscribes to fills yet, so there is nothing for a bus to carry; the shared code path between paper and real that the architecture asks for is kept by having both go through the same order file, the same checks and the same store.
+
+## What a paper fill is
+
+A paper fill records two figures from the aggregator's reply: the amount it quoted, and the least it says the swap would pay before failing instead. A quote is a promise, not a trade. A real swap could pay a little more than the quote, anything down to that floor, or fail and pay nothing.
+
+The cost figures below leave out rent. A token account the wallet does not have yet costs about 0.002 SOL the first time, which is around 1% of an $11 trade, and a route through a third token can need one for that token too.
+
+The database refuses any row whose mode is not `paper`. A later migration has to change that on purpose before a real fill can be stored.
+
+If a run dies after recording a fill, its report is lost but the fill is not: sending the same order again returns it.
+
+## What is checked
+
+- The whole order file is refused if any order in it is wrong: unknown fields, a token off the allowed list, an amount that is not a positive whole number, slippage above 3%, an id used twice. Nothing is asked or recorded. Problems with the file's shape are listed first; once the shape is right, every other problem is listed together.
+- No order may sell more of a token than the settings allow for that token. The limit lives in the executor's own settings, where whatever writes the orders cannot raise it. The engineering standards ask for a hard-coded size limit in the execution layer, and for bounds on settings that affect spending. This one is a required setting with no bound of its own, because an amount in a token's smallest unit means something different for every token.
+- Every order carries the range the sender expects back (`minBuyAmount` to `maxBuyAmount`), worked out from the sender's own price source. The order is refused when the aggregator's worst case is below the range or its quote is above it. Too good a quote is refused as well: it means the two price sources disagree, and recording it would flatter the paper results. Until the instructions themselves are checked (next slice), both figures compared here are the aggregator's own statements.
+- The reply must be for the question asked: same two tokens, same amount, exact-in, same slippage, a floor no looser than that slippage allows (rounded up, as the service rounds its own), and the reply format that was asked for. Anything else is treated as unusable.
+- The aggregator's own price-impact figure must be between zero and the limit. It is a second guard, not the main one.
+- An order id is filled at most once. A rerun returns the recorded fill and asks for no new price. The same id with different contents is refused.
+- "At most once" holds per database file, so a run never creates the database: a mistyped or moved path is an error, not a fresh start. `--init` creates it and stamps it as an orders database. It builds the file under another name and gives it its real name only once complete, so an `--init` that was interrupted can simply be run again. It will not replace a file that is already at the path, and it refuses to start while an earlier database's `-wal`, `-shm` or `-journal` file sits beside the path, because SQLite would read those into the new database. A file without the stamp is refused by a run and by `--init` alike, so an empty file or some other database is never taken over. The stamp is read from the file's first bytes before it is ever opened as a database, so a file without it is left byte for byte as it was. Anything at the path that is not a plain file is refused the same way. A path that reaches the file through a symbolic link is followed to the file itself, and a link that leads nowhere is refused. Hard links are not detected; two runs through two hard links would not share the lock, though the database would still fill each id once.
+- One run at a time per database. A second run started while one is going is turned away.
+
+None of this holds if the database file is deleted or swapped while a run is going. That run still reports its fills, and they are gone with the file.
+
+An order that is refused or fails records nothing, so it can be sent again.
+
+## Checked against the live service (29 Dec 2026)
+
+- The v1 swap paths stop working on 1 March 2027, so the client uses `/swap/v2/build`.
+- The reply format has a version. The default is "0" until 31 January 2027 and "1" from 1 February, and version 1 drops the lookup tables and compute-budget instructions this code reads. The client asks for version 0 by name and refuses any other.
+- The endpoint answers without an API key. Its documentation says thirty requests a minute. Its reply headers count five in any ten seconds, which is the tighter of the two, so requests are spaced 3 s apart: at most four in ten seconds, with one to spare for a run started just before. A request that is still told to slow down comes back failed and fills on the next run.
+- The reply carries the quote and the raw instructions (compute budget, setup, swap, cleanup) rather than a finished transaction. The client reads all of them now; the next slice checks them.
+- Quotes need a taker address. In paper mode the executor makes one up for the run. Its private half cannot be exported and is not kept.
+- The price-impact field is a fraction despite its name: `"0.001"` is 0.1%.
+- A there-and-back swap of $11 to $300 between USDC and SOL, cbBTC or wrapped ETH cost about 0.00 to 0.02% a side before network fees and rent.
+- A route can pass through a third token, and the setup instructions then create a token account for it.
+
+## What comes next
+
+1. Check the instructions before anything is signed: only the expected programs and instruction kinds, only this wallet's own token accounts, no other signer, and the price floor read from the swap instruction itself rather than from the reply's summary.
+2. Assemble the transaction from those instructions with our own blockhash and our own read of the lookup tables, simulate it, and compare what the simulation moves with the order.
+3. The wallet adapter with its spending limits, sending, and the record that stops a transaction being sent twice. A real order is recorded before it is sent, not after as a paper fill is.
+
+Four things have to be settled before any of that touches money:
+
+- The database is opened the way the observer's is, which can lose the last write in a power cut. The record written before a transaction is sent must not be lost that way.
+- A stop signal drops the request in hand. That is harmless for a quote. A send in flight must be finished and recorded, not dropped.
+- The once-only rule here is the paper version. ADR-003, on sending a real order at most once, is still to be written, with the slice that sends.
+- The per-order selling limit is a backstop. The wallet adapter's own spending limits (ADR-001) come on top of it.
+
+ADR-001 and ADR-002 govern those slices. One thing differs from how ADR-002 was written: it expects a finished transaction from the aggregator that is then inspected. The v2 endpoint hands back instructions instead, so the transaction is assembled here and each instruction can be checked on its own before it goes in. That needs its own ADR when the checking is built.

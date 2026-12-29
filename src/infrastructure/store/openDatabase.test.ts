@@ -1,4 +1,12 @@
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -136,6 +144,59 @@ describe('openDatabase', () => {
     ).toEqual([{ mint: 'MINT_A' }]);
     expect(upgraded.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     upgraded.close();
+  });
+
+  test('a missing file is made by default and refused when it must already exist', () => {
+    const path = freshPath();
+    expect(() => openDatabase({ path, logger, fileMustExist: true })).toThrow(
+      /unable to open database file/,
+    );
+    expect(existsSync(path)).toBe(false);
+    openDatabase({ path, logger }).close();
+    expect(existsSync(path)).toBe(true);
+    openDatabase({ path, logger, fileMustExist: true }).close();
+  });
+
+  test('a file the inspection refuses is closed and not written to', () => {
+    const path = freshPath();
+    const theirs = new Database(path);
+    theirs.exec('CREATE TABLE theirs (x)');
+    theirs.close();
+    const before = readFileSync(path);
+    const close = vi.spyOn(Database.prototype, 'close');
+    try {
+      expect(() =>
+        openDatabase({
+          path,
+          logger,
+          inspect: () => {
+            throw new Error('not ours');
+          },
+        }),
+      ).toThrow('not ours');
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      close.mockRestore();
+    }
+    expect(readFileSync(path).equals(before)).toBe(true);
+  });
+
+  test('the inspection sees the file before the journal mode is changed', () => {
+    const path = freshPath();
+    const theirs = new Database(path);
+    theirs.exec('CREATE TABLE theirs (x)');
+    theirs.close();
+    let seen: unknown;
+    const db = openDatabase({
+      path,
+      logger,
+      inspect: (opened) => {
+        seen = opened.pragma('journal_mode', { simple: true });
+      },
+    });
+    expect(seen).toBe('delete');
+    expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
+    db.close();
   });
 
   test('integers come back as bigint', () => {
