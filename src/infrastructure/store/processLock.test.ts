@@ -149,8 +149,9 @@ describe('acquireProcessLock', () => {
 });
 
 // The lock is a POSIX lock held through SQLite: opening and closing the same file any other way in
-// this process, even to read it, drops it. So only main.ts may name the file.
-test('only main.ts refers to the instance lock file', () => {
+// this process, even to read it, drops it. So only the code that takes a lock may name its file:
+// the observer in main.ts, and the executor, which locks its own database in its own process.
+test('only the two entry points that take an instance lock refer to its file', () => {
   const root = join(dirname(fileURLToPath(import.meta.url)), '../../..');
   const files = (dir: string): string[] =>
     readdirSync(dir).flatMap((name) => {
@@ -163,5 +164,5 @@ test('only main.ts refers to the instance lock file', () => {
     .filter((path) => readFileSync(path, 'utf8').includes('instance-lock'))
     .map((path) => relative(root, path));
 
-  expect(naming).toEqual(['src/main.ts']);
+  expect(naming.sort()).toEqual(['src/execution/executorCli.ts', 'src/main.ts']);
 });
