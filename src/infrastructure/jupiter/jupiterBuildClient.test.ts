@@ -249,7 +249,7 @@ describe('fetchSwapBuild', () => {
   });
 
   test('a reply as long as the limit is read, and one byte longer is not', async () => {
-    expect(MAX_REPLY_BYTES).toBe(1024 * 1024);
+    expect(MAX_REPLY_BYTES).toBe(256 * 1024);
     const reply = fixture('build-usdc-sol');
     const atLimit = reply + ' '.repeat(MAX_REPLY_BYTES - Buffer.byteLength(reply));
     expect(
@@ -261,7 +261,7 @@ describe('fetchSwapBuild', () => {
     );
     expect(over).toEqual({
       kind: 'err',
-      error: { kind: 'invalid_response', message: 'the reply is longer than 1048576 bytes' },
+      error: { kind: 'invalid_response', message: 'the reply is longer than 262144 bytes' },
     });
   });
 
@@ -290,7 +290,7 @@ describe('fetchSwapBuild', () => {
     const result = await client.fetchSwapBuild(REQUEST, new AbortController().signal);
     expect(result).toEqual({
       kind: 'err',
-      error: { kind: 'invalid_response', message: 'the reply is longer than 1048576 bytes' },
+      error: { kind: 'invalid_response', message: 'the reply is longer than 262144 bytes' },
     });
     expect(cancelled).toBe(true);
   });
@@ -313,6 +313,28 @@ describe('fetchSwapBuild', () => {
       kind: 'err',
       error: { kind: 'invalid_response', message: 'the reply is not JSON' },
     });
+  });
+
+  test('a reply that arrives a byte at a time reads the same, split characters and broken ones included', async () => {
+    const label = 'Dynamic Sw\u00e4p \u20ac\u{1f600}';
+    const reply = {
+      ...real(),
+      routePlan: [{ swapInfo: { label } }, { swapInfo: { label: 'BROKEN' } }],
+    };
+    const bytes = Buffer.from(JSON.stringify(reply));
+    // One byte that is not valid on its own, in place of the K.
+    bytes[bytes.indexOf('BROKEN') + 3] = 0xff;
+    const dripping = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      },
+    });
+    const client = createJupiterBuildClient({
+      fetchImpl: (async () => new Response(dripping)) as typeof fetch,
+    });
+    const result = await client.fetchSwapBuild(REQUEST, new AbortController().signal);
+    expect(result.kind === 'ok' && result.value.routeLabels).toEqual([label, 'BRO\uFFFDEN']);
   });
 
   test('a reply that starts with a byte-order mark is read as before', async () => {

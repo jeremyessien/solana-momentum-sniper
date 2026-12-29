@@ -11,8 +11,10 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 const TRANSACTION_VERSION = 0;
 const MAX_ERROR_BODY_CHARS = 200;
 // Real replies ran from 16 to 58 KB on 29 Dec 2026, most of it lookup-table contents. A body past
-// this is not a quote, and reading and parsing it whole would cost seconds before any check ran.
-export const MAX_REPLY_BYTES = 1024 * 1024;
+// this is not a quote and is dropped unparsed. The limit bounds the cost of a hostile reply, it
+// does not remove it: one made to fail every field took about half a second and 450 MiB to turn
+// down at this size, and 1.9 s at four times the size.
+export const MAX_REPLY_BYTES = 256 * 1024;
 const U64_MAX = (1n << 64n) - 1n;
 
 const addressSchema = z.string().refine((value) => isAddress(value), 'not a Solana address');
