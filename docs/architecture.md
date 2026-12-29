@@ -94,6 +94,8 @@ The reason this is its own module is that execution is mechanism, not policy. It
 
 The execution layer has two distinct implementations that can be swapped at startup based on configuration. The real executor constructs and submits actual Solana transactions. The paper executor records what trades would have happened without actually executing them, producing the same event outputs as the real executor so that downstream modules cannot tell the difference. This architectural separation between paper and real execution is what makes phase transitions safe. The strategies validated in paper mode are the exact same strategies that run with real money in later phases.
 
+The first piece of this layer is built differently from the paragraph above: a short-lived command that fills orders from a file on paper, with no event bus. `docs/execution-design-note.md` says why and what it keeps of the paper-and-real separation.
+
 ### The Position Monitor
 
 Once we have entered a position, the position monitor watches it. The module tracks current price, peak price reached, time held, and any red flag signals such as the creator wallet selling tokens or liquidity being removed from the pool. It evaluates exit conditions on a continuous basis and triggers the execution layer when an exit should happen.

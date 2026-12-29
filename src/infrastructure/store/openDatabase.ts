@@ -10,9 +10,14 @@ export const openDatabase = (deps: {
   readonly path: string;
   readonly logger: Logger;
   readonly migrationsDir?: string;
+  // Fail when the file is missing, instead of creating it.
+  readonly fileMustExist?: boolean;
+  // Runs before anything is written to the file. Throw to refuse it.
+  readonly inspect?: (db: Database.Database) => void;
 }): Database.Database => {
-  const db = new Database(deps.path);
+  const db = new Database(deps.path, { fileMustExist: deps.fileMustExist === true });
   try {
+    deps.inspect?.(db);
     // auto_vacuum only takes effect if set before WAL mode and before any table exists.
     db.pragma('auto_vacuum = INCREMENTAL');
     db.pragma('journal_mode = WAL');
