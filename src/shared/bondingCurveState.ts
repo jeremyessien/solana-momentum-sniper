@@ -1,3 +1,5 @@
+import { WRAPPED_SOL_MINT } from './solanaPrograms.js';
+
 export type BondingCurveState = {
   readonly virtualTokenReserves: bigint;
   readonly virtualQuoteReserves: bigint;
@@ -12,7 +14,7 @@ export type BondingCurveState = {
 export type BondingCurveClass = 'standard' | 'mayhem' | 'non_sol_quote';
 
 export const DEFAULT_ADDRESS = '11111111111111111111111111111111';
-export const WRAPPED_SOL_MINT = 'So11111111111111111111111111111111111111112';
+export { WRAPPED_SOL_MINT };
 
 export const classifyBondingCurve = (
   state: Pick<BondingCurveState, 'isMayhemMode' | 'quoteMint'>,

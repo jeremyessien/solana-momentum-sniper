@@ -66,6 +66,9 @@ const ConfigSchema = z.object({
     return problems.length > 0 ? z.NEVER : limits;
   }),
   EXECUTOR_MAX_PRICE_IMPACT_BPS: wholeNumber(1, 1_000, 100),
+  // The most a reply may bid for priority, in micro-lamports per compute unit. A swap is allowed up
+  // to 1.4 million units, so the default caps the priority fee at 0.00028 SOL.
+  EXECUTOR_MAX_COMPUTE_UNIT_PRICE: wholeNumber(1, 2_000_000, 200_000),
   // Orders, and later the instructions to sign, come from this host.
   // Only the bare address: a path, query or sign-in would end up inside every request.
   JUPITER_API_BASE_URL: z
