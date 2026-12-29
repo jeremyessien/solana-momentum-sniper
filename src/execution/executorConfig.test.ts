@@ -26,8 +26,14 @@ describe('loadExecutorConfig', () => {
     );
     expect(loaded.value.EXECUTOR_MAX_PRICE_IMPACT_BPS).toBe(100);
     expect(maxPriceImpactFraction(loaded.value)).toBe(0.01);
+    expect(loaded.value.EXECUTOR_MAX_COMPUTE_UNIT_PRICE).toBe(200_000);
     expect(loaded.value.JUPITER_API_BASE_URL).toBe('https://api.jup.ag');
     expect(loaded.value.LOG_LEVEL).toBe('info');
+  });
+
+  test.each([1, 2_000_000])('a priority fee limit of %i is accepted', (limit) => {
+    const loaded = loadExecutorConfig(env({ EXECUTOR_MAX_COMPUTE_UNIT_PRICE: String(limit) }));
+    expect(loaded.kind === 'ok' && loaded.value.EXECUTOR_MAX_COMPUTE_UNIT_PRICE).toBe(limit);
   });
 
   test('the price impact limit is given in hundredths of a percent', () => {
@@ -161,6 +167,21 @@ describe('loadExecutorConfig', () => {
         `EXECUTOR_MAX_PRICE_IMPACT_BPS: ${WHOLE}`,
       ],
     ),
+    [
+      'a priority fee limit of zero',
+      { EXECUTOR_MAX_COMPUTE_UNIT_PRICE: '0' },
+      'EXECUTOR_MAX_COMPUTE_UNIT_PRICE: ',
+    ],
+    [
+      'a priority fee limit above two million',
+      { EXECUTOR_MAX_COMPUTE_UNIT_PRICE: '2000001' },
+      'EXECUTOR_MAX_COMPUTE_UNIT_PRICE: ',
+    ],
+    [
+      'a priority fee limit that is not a whole number',
+      { EXECUTOR_MAX_COMPUTE_UNIT_PRICE: '1e5' },
+      'EXECUTOR_MAX_COMPUTE_UNIT_PRICE: must be a whole number',
+    ],
     [
       'a quote service address that is not a URL',
       { JUPITER_API_BASE_URL: 'api.jup.ag' },

@@ -10,6 +10,11 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 // is always asked for by name.
 const TRANSACTION_VERSION = 0;
 const MAX_ERROR_BODY_CHARS = 200;
+// Real replies ran from 16 to 58 KB on 29 Dec 2026, most of it lookup-table contents. A body past
+// this is not a quote and is dropped unparsed. The limit bounds the cost of a hostile reply, it
+// does not remove it: one made to fail every field took about half a second and 450 MiB to turn
+// down at this size, and 1.9 s at four times the size.
+export const MAX_REPLY_BYTES = 256 * 1024;
 const U64_MAX = (1n << 64n) - 1n;
 
 const addressSchema = z.string().refine((value) => isAddress(value), 'not a Solana address');
@@ -50,6 +55,25 @@ const buildSchema = z.looseObject({
   addressesByLookupTableAddress: z.record(addressSchema, z.array(z.string())).nullish(),
   transactionVersion: z.number(),
 });
+
+// The body as text, or undefined once it has run past the limit; the rest is then left unread.
+const readBody = async (response: Response, limit: number): Promise<string | undefined> => {
+  if (response.body === null) return '';
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      void reader.cancel().catch(() => {});
+      return undefined;
+    }
+    chunks.push(value);
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
+};
 
 export type SwapBuildRequest = {
   readonly inputMint: string;
@@ -172,7 +196,7 @@ export const createJupiterBuildClient = (
     const signal = AbortSignal.any([parentSignal, timeout]);
 
     let status: number;
-    let text: string;
+    let body: string | undefined;
     try {
       // A redirect would send the order, and later the instructions to sign, to another host.
       const response = await fetchImpl(`${baseUrl}/swap/v2/build?${query.toString()}`, {
@@ -180,7 +204,7 @@ export const createJupiterBuildClient = (
         redirect: 'error',
       });
       status = response.status;
-      text = await response.text();
+      body = await readBody(response, MAX_REPLY_BYTES);
     } catch (e) {
       if (parentSignal.aborted) return err({ kind: 'stopped' });
       if (timeout.aborted) return err({ kind: 'timeout' });
@@ -189,12 +213,22 @@ export const createJupiterBuildClient = (
 
     if (status === 429) return err({ kind: 'rate_limited' });
     if (status < 200 || status >= 300) {
-      return err({ kind: 'http_error', status, body: text.slice(0, MAX_ERROR_BODY_CHARS) });
+      return err({
+        kind: 'http_error',
+        status,
+        body: (body ?? '').slice(0, MAX_ERROR_BODY_CHARS),
+      });
+    }
+    if (body === undefined) {
+      return err({
+        kind: 'invalid_response',
+        message: `the reply is longer than ${MAX_REPLY_BYTES} bytes`,
+      });
     }
 
     let json: unknown;
     try {
-      json = JSON.parse(text);
+      json = JSON.parse(body);
     } catch {
       return err({ kind: 'invalid_response', message: 'the reply is not JSON' });
     }

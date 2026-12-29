@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest';
+import { deriveTokenAccount } from './execution/verification/verifySwapInstructions.js';
 
 // These start the entry script as a process of its own, the way it is run for real, against a quote
 // service faked on this machine. They cover what only a real process shows: the exit code, what
@@ -27,13 +28,31 @@ const REPLY = readFileSync(
   'utf8',
 );
 const SLOW = 30_000;
+// The address the reply was captured for.
+const CAPTURE_WALLET = '2SGBHU73wogxaVfXdvWQ3KSBFwGNiFann5kfZsMh5v9K';
+
+// Answers as the aggregator does, with instructions for whoever asks: the capture wallet and its two
+// token accounts are swapped for the asker's.
+const replyFor = async (taker: string, body: string): Promise<string> => {
+  let text = body.replaceAll(CAPTURE_WALLET, taker);
+  for (const mint of [USDC, WSOL]) {
+    text = text.replaceAll(
+      await deriveTokenAccount(CAPTURE_WALLET, mint),
+      await deriveTokenAccount(taker, mint),
+    );
+  }
+  return text;
+};
 const { PATH = '' } = process.env;
 
 let onRequest: () => void = () => {};
-const service = createServer((_request, response) => {
-  response.setHeader('content-type', 'application/json');
-  response.end(REPLY);
-  onRequest();
+const service = createServer((request, response) => {
+  const taker = new URL(request.url ?? '', 'http://localhost').searchParams.get('taker') ?? '';
+  void replyFor(taker, REPLY).then((body) => {
+    response.setHeader('content-type', 'application/json');
+    response.end(body);
+    onRequest();
+  });
 });
 let serviceUrl = '';
 beforeAll(async () => {
