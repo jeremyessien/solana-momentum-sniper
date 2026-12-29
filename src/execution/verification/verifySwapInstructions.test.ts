@@ -1399,6 +1399,12 @@ test.each([
     'its amounts are not token amounts',
   ],
   [
+    'an id that is not text',
+    { id: { toString: () => 't:1' } as unknown as string },
+    'order.id',
+    'not text',
+  ],
+  [
     'a slippage limit that is not a number',
     { maxSlippageBps: Number.NaN },
     'order.maxSlippageBps',
@@ -1426,6 +1432,29 @@ test.each([
   expect(await verify('usdc-sol', SEALED_REPLY, over)).toEqual({
     kind: 'err',
     error: [{ where, reason }],
+  });
+});
+
+test('only the fields of an order are kept, whatever else was put on it', async () => {
+  const withMore = { ...ORDERS['usdc-sol'], extra: { anything: [1, 2, 3] } };
+  const result = await verifySwapInstructions({
+    order: withMore,
+    build: await load('usdc-sol'),
+    wallet: WALLET,
+    maxComputeUnitPrice: MAX_PRICE,
+  });
+  expect(result.kind === 'ok' && result.value.order).toStrictEqual(ORDERS['usdc-sol']);
+});
+
+test('a stated quote that is a number, not a whole token amount, is refused', async () => {
+  const build = await load('usdc-sol');
+  const result = await verify('usdc-sol', {
+    ...build,
+    quotedOutputAmount: Number(build.quotedOutputAmount) as unknown as bigint,
+  });
+  expect(result).toEqual({
+    kind: 'err',
+    error: [{ where: 'quote', reason: 'not a token amount' }],
   });
 });
 

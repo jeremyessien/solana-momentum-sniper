@@ -206,7 +206,26 @@ const takeSnapshot = (
   input: VerifySwapInput,
 ): Result<Snapshot, readonly InstructionViolation[]> => {
   const { wallet, maxComputeUnitPrice } = input;
-  const order = { ...input.order };
+  // Field by field, so nothing else the caller put on the order comes along.
+  const {
+    id,
+    inputMint,
+    outputMint,
+    inputAmount,
+    minimumOutputAmount,
+    maximumOutputAmount,
+    maxSlippageBps,
+  } = input.order;
+  const order: SwapOrder = {
+    id,
+    inputMint,
+    outputMint,
+    inputAmount,
+    minimumOutputAmount,
+    maximumOutputAmount,
+    maxSlippageBps,
+  };
+  if (typeof id !== 'string') return one('order.id', 'not text');
   for (const [name, value] of [
     ['wallet', wallet],
     ['order.inputMint', order.inputMint],
@@ -254,6 +273,7 @@ const takeSnapshot = (
 
   // Anything too long to be a swap is refused on its length, so a reply cannot buy itself time or
   // memory here. Each length is asked for once and the copy goes no further than that answer.
+  if (typeof quotedOutputAmount !== 'bigint') return one('quote', 'not a token amount');
   const tableCount: unknown = lookupTableAddresses?.length;
   const otherCount: unknown = otherInstructions?.length;
   if (!isCount(tableCount)) return one('lookup tables', 'is not a list');
