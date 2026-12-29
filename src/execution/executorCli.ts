@@ -144,6 +144,7 @@ const run = async (deps: ExecutorCliDeps): Promise<ExecutorRun> => {
               nowMs: () => deps.clock.now().getTime(),
               taker,
               maxPriceImpactFraction: maxPriceImpactFraction(config),
+              maxComputeUnitPrice: BigInt(config.EXECUTOR_MAX_COMPUTE_UNIT_PRICE),
             },
             order,
             signal,

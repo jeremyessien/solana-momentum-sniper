@@ -1,6 +1,6 @@
 # Execution: design note
 
-This covers the executor, the part that turns a swap order into a fill. It is being built in slices. The first one (issue #111) fills orders on paper from live quotes and holds no key.
+This covers the executor, the part that turns a swap order into a fill. It is being built in slices. So far it fills orders on paper from live quotes, checks the swap instructions that come with each quote, and holds no key.
 
 ## What it does
 
@@ -48,6 +48,7 @@ Settings come from the environment:
 - `EXECUTOR_DATABASE_PATH`: an absolute path to the orders database, written plainly: no space at either end, no trailing or doubled slash, no `.` or `..` parts.
 - `EXECUTOR_MAX_SELL_AMOUNTS`: the tokens orders may name, each with the most one order may sell of it in the token's smallest unit, as `<mint>=<amount>,<mint>=<amount>`. At least two tokens. There is no default.
 - `EXECUTOR_MAX_PRICE_IMPACT_BPS`: optional, default 100.
+- `EXECUTOR_MAX_COMPUTE_UNIT_PRICE`: optional, the most a reply may bid for priority, in micro-lamports per compute unit. Default 200,000.
 - `JUPITER_API_BASE_URL`: optional; the bare https address of the quote service.
 - `LOG_LEVEL`: optional.
 
@@ -67,7 +68,7 @@ It uses no event bus. That departs from the architecture document, which describ
 
 ## What a paper fill is
 
-A paper fill records two figures from the aggregator's reply: the amount it quoted, and the least it says the swap would pay before failing instead. A quote is a promise, not a trade. A real swap could pay a little more than the quote, anything down to that floor, or fail and pay nothing.
+A paper fill records two figures: the amount the aggregator quoted, and the least the swap instruction itself would let the swap pay before failing instead. A quote is a promise, not a trade. A real swap could pay a little more than the quote, anything down to that floor, or fail and pay nothing.
 
 The cost figures below leave out rent. A token account the wallet does not have yet costs about 0.002 SOL the first time, which is around 1% of an $11 trade, and a route through a third token can need one for that token too.
 
@@ -79,9 +80,11 @@ If a run dies after recording a fill, its report is lost but the fill is not: se
 
 - The whole order file is refused if any order in it is wrong: unknown fields, a token off the allowed list, an amount that is not a positive whole number, slippage above 3%, an id used twice. Nothing is asked or recorded. Problems with the file's shape are listed first; once the shape is right, every other problem is listed together.
 - No order may sell more of a token than the settings allow for that token. The limit lives in the executor's own settings, where whatever writes the orders cannot raise it. The engineering standards ask for a hard-coded size limit in the execution layer, and for bounds on settings that affect spending. This one is a required setting with no bound of its own, because an amount in a token's smallest unit means something different for every token.
-- Every order carries the range the sender expects back (`minBuyAmount` to `maxBuyAmount`), worked out from the sender's own price source. The order is refused when the aggregator's worst case is below the range or its quote is above it. Too good a quote is refused as well: it means the two price sources disagree, and recording it would flatter the paper results. Until the instructions themselves are checked (next slice), both figures compared here are the aggregator's own statements.
+- Every order carries the range the sender expects back (`minBuyAmount` to `maxBuyAmount`), worked out from the sender's own price source. The order is refused when the aggregator's worst case is below the range or its quote is above it. Too good a quote is refused as well: it means the two price sources disagree, and recording it would flatter the paper results.
 - The reply must be for the question asked: same two tokens, same amount, exact-in, same slippage, a floor no looser than that slippage allows (rounded up, as the service rounds its own), and the reply format that was asked for. Anything else is treated as unusable.
 - The aggregator's own price-impact figure must be between zero and the limit. It is a second guard, not the main one.
+- A reply longer than 1 MiB is dropped at that point and never parsed. Real replies ran from 16 to 58 KB.
+- The instructions that come with the quote must be a plain swap for this order and nothing more. Each one has to match a short list of known shapes, and the price floor is read from the swap instruction's own bytes. ADR-012 has the list and the reasons. A paper fill is recorded only when they pass, with the made-up address standing in for the wallet.
 - An order id is filled at most once. A rerun returns the recorded fill and asks for no new price. The same id with different contents is refused.
 - "At most once" holds per database file, so a run never creates the database: a mistyped or moved path is an error, not a fresh start. `--init` creates it and stamps it as an orders database. It builds the file under another name and gives it its real name only once complete, so an `--init` that was interrupted can simply be run again. It will not replace a file that is already at the path, and it refuses to start while an earlier database's `-wal`, `-shm` or `-journal` file sits beside the path, because SQLite would read those into the new database. A file without the stamp is refused by a run and by `--init` alike, so an empty file or some other database is never taken over. The stamp is read from the file's first bytes before it is ever opened as a database, so a file without it is left byte for byte as it was. Anything at the path that is not a plain file is refused the same way. A path that reaches the file through a symbolic link is followed to the file itself, and a link that leads nowhere is refused. Hard links are not detected; two runs through two hard links would not share the lock, though the database would still fill each id once.
 - One run at a time per database. A second run started while one is going is turned away.
@@ -95,7 +98,9 @@ An order that is refused or fails records nothing, so it can be sent again.
 - The v1 swap paths stop working on 1 March 2027, so the client uses `/swap/v2/build`.
 - The reply format has a version. The default is "0" until 31 January 2027 and "1" from 1 February, and version 1 drops the lookup tables and compute-budget instructions this code reads. The client asks for version 0 by name and refuses any other.
 - The endpoint answers without an API key. Its documentation says thirty requests a minute. Its reply headers count five in any ten seconds, which is the tighter of the two, so requests are spaced 3 s apart: at most four in ten seconds, with one to spare for a run started just before. A request that is still told to slow down comes back failed and fills on the next run.
-- The reply carries the quote and the raw instructions (compute budget, setup, swap, cleanup) rather than a finished transaction. The client reads all of them now; the next slice checks them.
+- The reply carries the quote and the raw instructions (compute budget, setup, swap, cleanup) rather than a finished transaction.
+- The swap instruction comes in two forms. The second, which passes the tokens through accounts the swap program owns, came back 3 times in 22 replies and 3 times in 48. Both layouts were confirmed against the program's published on-chain interface.
+- About one reply in twenty (7 of 140 on 29 December) routes through a token held under the newer token program, and is refused for creating an account there. The two orders that were sent again each filled, by another route.
 - Quotes need a taker address. In paper mode the executor makes one up for the run. Its private half cannot be exported and is not kept.
 - The price-impact field is a fraction despite its name: `"0.001"` is 0.1%.
 - A there-and-back swap of $11 to $300 between USDC and SOL, cbBTC or wrapped ETH cost about 0.00 to 0.02% a side before network fees and rent.
@@ -103,15 +108,15 @@ An order that is refused or fails records nothing, so it can be sent again.
 
 ## What comes next
 
-1. Check the instructions before anything is signed: only the expected programs and instruction kinds, only this wallet's own token accounts, no other signer, and the price floor read from the swap instruction itself rather than from the reply's summary.
-2. Assemble the transaction from those instructions with our own blockhash and our own read of the lookup tables, simulate it, and compare what the simulation moves with the order.
-3. The wallet adapter with its spending limits, sending, and the record that stops a transaction being sent twice. A real order is recorded before it is sent, not after as a paper fill is.
+1. Assemble the transaction from the checked instructions with our own blockhash and our own read of the lookup tables, simulate it, and compare every change to the wallet's balances with the order. The instruction checks do not look inside the route, so this is the step that proves only the order's input is spent. The balances to compare come from the simulation's own result, the wallet's SOL included, not from the accounts the checker names.
+2. The wallet adapter with its spending limits, sending, and the record that stops a transaction being sent twice. A real order is recorded before it is sent, not after as a paper fill is.
 
-Four things have to be settled before any of that touches money:
+Five things have to be settled before any of that touches money:
 
 - The database is opened the way the observer's is, which can lose the last write in a power cut. The record written before a transaction is sent must not be lost that way.
 - A stop signal drops the request in hand. That is harmless for a quote. A send in flight must be finished and recorded, not dropped.
 - The once-only rule here is the paper version. ADR-003, on sending a real order at most once, is still to be written, with the slice that sends.
 - The per-order selling limit is a backstop. The wallet adapter's own spending limits (ADR-001) come on top of it.
+- A refused reply is a result and a log line today. ADR-002 asks for a rejection event that counts toward the circuit breaker, and that has to exist before anything is signed.
 
-ADR-001 and ADR-002 govern those slices. One thing differs from how ADR-002 was written: it expects a finished transaction from the aggregator that is then inspected. The v2 endpoint hands back instructions instead, so the transaction is assembled here and each instruction can be checked on its own before it goes in. That needs its own ADR when the checking is built.
+ADR-001 and ADR-002 govern those slices, with ADR-012 amending ADR-002 for an aggregator that hands back instructions rather than a finished transaction.

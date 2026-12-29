@@ -31,6 +31,7 @@ import {
   USAGE,
 } from './executorCli.js';
 import type { OrderResult } from './runExecutor.js';
+import { deriveTokenAccount } from './verification/verifySwapInstructions.js';
 
 // The real lock, with a moment just before it is taken where a test can act as some other program.
 const seam = vi.hoisted(() => ({ beforeLock: (): void => {} }));
@@ -54,6 +55,21 @@ const REPLY = readFileSync(
   'utf8',
 );
 const NOW = new Date('2026-12-29T10:00:00.000Z');
+// The address the reply was captured for.
+const CAPTURE_WALLET = '2SGBHU73wogxaVfXdvWQ3KSBFwGNiFann5kfZsMh5v9K';
+
+// Answers as the aggregator does, with instructions for whoever asks: the capture wallet and its two
+// token accounts are swapped for the asker's.
+const replyFor = async (taker: string, body: string): Promise<string> => {
+  let text = body.replaceAll(CAPTURE_WALLET, taker);
+  for (const mint of [USDC, WSOL]) {
+    text = text.replaceAll(
+      await deriveTokenAccount(CAPTURE_WALLET, mint),
+      await deriveTokenAccount(taker, mint),
+    );
+  }
+  return text;
+};
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -87,8 +103,10 @@ const world = (options: { reply?: string; status?: number } = {}) => {
     },
   };
   const fetchImpl = (async (url: string | URL | Request) => {
-    requests.push(new URL(String(url)));
-    return new Response(options.reply ?? REPLY, { status: options.status ?? 200 });
+    const asked = new URL(String(url));
+    requests.push(asked);
+    const body = await replyFor(asked.searchParams.get('taker') ?? '', options.reply ?? REPLY);
+    return new Response(body, { status: options.status ?? 200 });
   }) as typeof fetch;
   const env: NodeJS.ProcessEnv = {
     EXECUTOR_DATABASE_PATH: database,
@@ -395,7 +413,7 @@ describe('filling orders', () => {
       id: 'a:1',
       mode: 'paper',
       quotedOutputAmount: '167237896',
-      worstCaseOutputAmount: '166401707',
+      worstCaseOutputAmount: '166401706',
       priceImpactFraction: 0,
       route: ['Dynamic Swap'],
       filledAtMs: NOW.getTime(),
@@ -441,6 +459,60 @@ describe('filling orders', () => {
     expect(w.requests.map((url) => `${url.origin}${url.pathname}`)).toEqual([
       `${origin}/swap/v2/build`,
     ]);
+  });
+
+  test('a reply with an instruction beyond the swap is refused, with the reason in the result', async () => {
+    const reply = JSON.parse(REPLY);
+    const w = world({ reply: JSON.stringify({ ...reply, tipInstruction: reply.swapInstruction }) });
+    await w.cli(['--init']);
+    const run = await w.cli([w.orderFile(order('a:1'))]);
+    expect(run).toEqual({
+      exitCode: EXIT_NOT_ALL_FILLED,
+      output: {
+        results: [
+          {
+            id: 'a:1',
+            mode: 'paper',
+            status: 'rejected',
+            reason: 'the swap instructions were refused (tip: the reply carries a tip instruction)',
+          },
+        ],
+      },
+    });
+  });
+
+  test('the priority fee limit comes from the settings', async () => {
+    const w = world();
+    await w.cli(['--init']);
+    const env = { ...w.env, EXECUTOR_MAX_COMPUTE_UNIT_PRICE: '1' };
+    const run = await w.cli([w.orderFile(order('a:1'))], { env });
+    expect(resultsOf(run).map((r) => r.reason)).toEqual([
+      expect.stringMatching(
+        /^the swap instructions were refused \(fee\[0\]: compute unit price \d+ is above the limit 1\)$/,
+      ),
+    ]);
+  });
+
+  test('the priority fee limit can be raised from the settings as well as lowered', async () => {
+    const reply = JSON.parse(REPLY);
+    const price = Buffer.alloc(9);
+    price.writeUInt8(3, 0);
+    price.writeBigUInt64LE(300_000n, 1);
+    const dearer = {
+      ...reply,
+      computeBudgetInstructions: [
+        { ...reply.computeBudgetInstructions[0], data: price.toString('base64') },
+      ],
+    };
+    const w = world({ reply: JSON.stringify(dearer) });
+    await w.cli(['--init']);
+    const refused = await w.cli([w.orderFile(order('a:1'))]);
+    expect(resultsOf(refused).map((r) => r.reason)).toEqual([
+      'the swap instructions were refused (fee[0]: compute unit price 300000 is above the limit 200000)',
+    ]);
+    const env = { ...w.env, EXECUTOR_MAX_COMPUTE_UNIT_PRICE: '300000' };
+    const run = await w.cli([w.orderFile(order('a:1'))], { env });
+    expect(resultsOf(run).map((r) => r.status)).toEqual(['filled']);
   });
 
   test('the price impact limit comes from the settings', async () => {

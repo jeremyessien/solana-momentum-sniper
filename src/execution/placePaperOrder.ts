@@ -4,8 +4,10 @@ import type {
 } from '../infrastructure/jupiter/jupiterBuildClient.js';
 import type { SwapOrder } from '../shared/swapOrder.js';
 import type { OrderStore, PaperFill } from './orderStore.js';
+import { verifySwapInstructions } from './verification/verifySwapInstructions.js';
 
-// 'rejected' means a guard refused the order as it stands (id reuse, a price outside its range).
+// 'rejected' means a guard refused the order as it stands (id reuse, a price outside its range,
+// instructions that are not a plain swap for this order).
 // 'failed' means the quote service or the database could not be used this time.
 // Neither records anything, so the same id can be sent again.
 export type PaperOrderOutcome =
@@ -20,6 +22,8 @@ export type PlacePaperOrderDeps = {
   readonly nowMs: () => number;
   readonly taker: string;
   readonly maxPriceImpactFraction: number;
+  // Micro-lamports per compute unit.
+  readonly maxComputeUnitPrice: bigint;
 };
 
 const ID_REUSED = 'this order id was already used for a different order';
@@ -104,9 +108,23 @@ export const placePaperOrder = async (
     };
   }
 
+  // The same check a real order gets before anything is assembled or signed, so a paper fill is
+  // only recorded for instructions that would have been accepted.
+  const checked = await verifySwapInstructions({
+    order,
+    build,
+    wallet: deps.taker,
+    maxComputeUnitPrice: deps.maxComputeUnitPrice,
+  });
+  if (checked.kind === 'err') {
+    const refusals = checked.error.map(({ where, reason }) => `${where}: ${reason}`).join('; ');
+    return { kind: 'rejected', reason: `the swap instructions were refused (${refusals})` };
+  }
+
   const fill: PaperFill = {
-    quotedOutputAmount: build.quotedOutputAmount,
-    worstCaseOutputAmount: build.worstCaseOutputAmount,
+    quotedOutputAmount: checked.value.quotedOutputAmount,
+    // Worked out from the swap instruction itself, not taken from the reply's summary.
+    worstCaseOutputAmount: checked.value.enforcedMinimumOutput,
     priceImpactFraction: impact,
     routeLabels: build.routeLabels,
     filledAtMs: deps.nowMs(),

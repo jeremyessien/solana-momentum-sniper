@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
 import {
   createJupiterBuildClient,
+  MAX_REPLY_BYTES,
   type SwapBuildRequest,
   slippageFloor,
 } from './jupiterBuildClient.js';
@@ -245,6 +246,81 @@ describe('fetchSwapBuild', () => {
       throw new Error(JSON.stringify(result));
     }
     expect(result.error.message.startsWith(message)).toBe(true);
+  });
+
+  test('a reply as long as the limit is read, and one byte longer is not', async () => {
+    expect(MAX_REPLY_BYTES).toBe(1024 * 1024);
+    const reply = fixture('build-usdc-sol');
+    const atLimit = reply + ' '.repeat(MAX_REPLY_BYTES - Buffer.byteLength(reply));
+    expect(
+      (await replying(atLimit).client.fetchSwapBuild(REQUEST, new AbortController().signal)).kind,
+    ).toBe('ok');
+    const over = await replying(`${atLimit} `).client.fetchSwapBuild(
+      REQUEST,
+      new AbortController().signal,
+    );
+    expect(over).toEqual({
+      kind: 'err',
+      error: { kind: 'invalid_response', message: 'the reply is longer than 1048576 bytes' },
+    });
+  });
+
+  // Stands in for a body with no end. It fails once it has been read well past the limit, so a
+  // client that stopped stopping fails its test at once and does not fill the memory.
+  const endless = (onCancel: () => void = () => {}) => {
+    let sent = 0;
+    return new ReadableStream<Uint8Array>({
+      pull: (controller) => {
+        sent += 64 * 1024;
+        if (sent > 2 * MAX_REPLY_BYTES) controller.error(new Error('read far past the limit'));
+        else controller.enqueue(new Uint8Array(64 * 1024).fill(0x20));
+      },
+      cancel: onCancel,
+    });
+  };
+
+  test('a reply that never ends is dropped at the limit, not read to its end', async () => {
+    let cancelled = false;
+    const body = endless(() => {
+      cancelled = true;
+    });
+    const client = createJupiterBuildClient({
+      fetchImpl: (async () => new Response(body)) as typeof fetch,
+    });
+    const result = await client.fetchSwapBuild(REQUEST, new AbortController().signal);
+    expect(result).toEqual({
+      kind: 'err',
+      error: { kind: 'invalid_response', message: 'the reply is longer than 1048576 bytes' },
+    });
+    expect(cancelled).toBe(true);
+  });
+
+  test('an error status with an endless body is still reported by its status', async () => {
+    const client = createJupiterBuildClient({
+      fetchImpl: (async () => new Response(endless(), { status: 500 })) as typeof fetch,
+    });
+    expect(await client.fetchSwapBuild(REQUEST, new AbortController().signal)).toEqual({
+      kind: 'err',
+      error: { kind: 'http_error', status: 500, body: '' },
+    });
+  });
+
+  test('a reply with no body at all is not JSON', async () => {
+    const client = createJupiterBuildClient({
+      fetchImpl: (async () => new Response(null)) as typeof fetch,
+    });
+    expect(await client.fetchSwapBuild(REQUEST, new AbortController().signal)).toEqual({
+      kind: 'err',
+      error: { kind: 'invalid_response', message: 'the reply is not JSON' },
+    });
+  });
+
+  test('a reply that starts with a byte-order mark is read as before', async () => {
+    const result = await replying(`\uFEFF${fixture('build-usdc-sol')}`).client.fetchSwapBuild(
+      REQUEST,
+      new AbortController().signal,
+    );
+    expect(result.kind).toBe('ok');
   });
 
   test('429 is reported as rate limiting, other failures with their status and a short body', async () => {
