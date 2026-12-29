@@ -1381,6 +1381,24 @@ test.each([
     'its amounts are not token amounts',
   ],
   [
+    'a floor that is a number, not a whole token amount',
+    { minimumOutputAmount: 166_000_000 as unknown as bigint },
+    'order',
+    'its amounts are not token amounts',
+  ],
+  [
+    'a floor that is not a number at all',
+    { minimumOutputAmount: Number.NaN as unknown as bigint },
+    'order',
+    'its amounts are not token amounts',
+  ],
+  [
+    'a ceiling that is a number, not a whole token amount',
+    { maximumOutputAmount: 332_000_000 as unknown as bigint },
+    'order',
+    'its amounts are not token amounts',
+  ],
+  [
     'a slippage limit that is not a number',
     { maxSlippageBps: Number.NaN },
     'order.maxSlippageBps',
@@ -1645,18 +1663,127 @@ describe('objects that answer differently each time they are asked', () => {
     });
   };
 
+  // Reads like the real thing except for what it says its length is.
+  const sized = <T extends object>(real: T, length: unknown): T =>
+    new Proxy(real, {
+      get: (inner, key) => (key === 'length' ? length : Reflect.get(inner, key)),
+    });
+  const shared = new ArrayBuffer(9);
+  Object.assign(shared, { [Symbol.toPrimitive]: () => 0 });
+
+  test.each([
+    ['text', '79'],
+    ['a fraction', 79.5],
+    ['below nothing', -1],
+    ['not a number', Number.NaN],
+    ['an object that reads as nothing', { valueOf: (): number => 0 }],
+    ['a buffer that reads as nothing', shared],
+    ['missing', undefined],
+  ])('a length that is %s is not counted to', async (_name, length) => {
+    const build = await load('sol-usdc');
+    const { accounts, data } = build.swapInstruction;
+    // Only the refusals are compared: an object with a length like these is not one to hand a
+    // matcher, which walks whatever it is given if the check ever lets one through.
+    const found = async (changed: SwapBuild) => {
+      const result = await verify('sol-usdc', changed);
+      return result.kind === 'err' ? result.error : 'accepted';
+    };
+    for (const part of [
+      { accounts: sized([...accounts], length) },
+      { data: sized(new Uint8Array(data), length) },
+    ]) {
+      expect(
+        await found({ ...build, swapInstruction: { ...build.swapInstruction, ...part } }),
+      ).toEqual([{ where: 'swap', reason: 'is not in the form of an instruction' }]);
+    }
+    const lists = [
+      ['fee', { computeBudgetInstructions: sized([...build.computeBudgetInstructions], length) }],
+      ['setup', { setupInstructions: sized([...build.setupInstructions], length) }],
+      ['other', { otherInstructions: sized([...build.otherInstructions], length) }],
+      ['lookup tables', { lookupTableAddresses: sized([...build.lookupTableAddresses], length) }],
+    ] as const;
+    for (const [where, part] of lists) {
+      expect(await found({ ...build, ...part })).toEqual([{ where, reason: 'is not a list' }]);
+    }
+  });
+
+  test('an instruction with a part missing, or missing altogether, is refused', async () => {
+    const build = await load('sol-usdc');
+    const refused = (where: string, reason: string) => ({
+      kind: 'err',
+      error: [{ where, reason }],
+    });
+    const bare = { programId: JUPITER_SWAP_PROGRAM } as unknown as SwapInstruction;
+    expect(await verify('sol-usdc', { ...build, swapInstruction: bare })).toEqual(
+      refused('swap', 'is not in the form of an instruction'),
+    );
+    const gone = [undefined, null] as unknown as SwapInstruction[];
+    for (const nothing of gone) {
+      expect(await verify('sol-usdc', { ...build, swapInstruction: nothing })).toEqual(
+        refused('swap', 'is missing'),
+      );
+      expect(
+        await verify('sol-usdc', {
+          ...build,
+          setupInstructions: build.setupInstructions.map((ix, i) => (i === 1 ? nothing : ix)),
+        }),
+      ).toEqual(refused('setup[1]', 'is missing'));
+    }
+    expect(
+      await verify('sol-usdc', {
+        ...build,
+        cleanupInstruction: undefined as unknown as SwapInstruction,
+      }),
+    ).toEqual(refused('cleanup', 'is missing'));
+    const noTip = await verify('sol-usdc', {
+      ...build,
+      tipInstruction: undefined as unknown as null,
+    });
+    expect(noTip).toEqual(refused('tip', 'the reply carries a tip instruction'));
+  });
+
   test('each part of the reply, and of an instruction, is read from the caller once', async () => {
     const build = await load('sol-usdc');
     const replyReads: Record<string, number> = {};
     const swapReads: Record<string, number> = {};
+    const listReads: Record<string, Record<string, number>> = {};
+    const counted = <T extends object>(name: string, list: T): T => {
+      const reads: Record<string, number> = {};
+      listReads[name] = reads;
+      return counting(list, reads);
+    };
+    const { accounts, data } = build.swapInstruction;
     const result = await verify(
       'sol-usdc',
       counting(
-        { ...build, swapInstruction: counting(build.swapInstruction, swapReads) },
+        {
+          ...build,
+          computeBudgetInstructions: counted('fee', [...build.computeBudgetInstructions]),
+          setupInstructions: counted('setup', [...build.setupInstructions]),
+          otherInstructions: counted('other', [...build.otherInstructions]),
+          lookupTableAddresses: counted('tables', [...build.lookupTableAddresses]),
+          swapInstruction: counting(
+            {
+              ...build.swapInstruction,
+              accounts: counted('accounts', [...accounts]),
+              data: counted('data', new Uint8Array(data)),
+            },
+            swapReads,
+          ),
+        },
         replyReads,
       ),
     );
     expect(result.kind).toBe('ok');
+    const lengthsAsked = Object.entries(listReads).map(([name, { length }]) => [name, length]);
+    expect(Object.fromEntries(lengthsAsked)).toEqual({
+      fee: 1,
+      setup: 1,
+      other: 1,
+      tables: 1,
+      accounts: 1,
+      data: 1,
+    });
     expect(replyReads).toEqual({
       computeBudgetInstructions: 1,
       setupInstructions: 1,

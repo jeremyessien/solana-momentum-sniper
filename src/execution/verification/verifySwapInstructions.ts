@@ -150,18 +150,22 @@ type Snapshot = {
 const isAddressText = (value: unknown): value is string =>
   typeof value === 'string' && isAddress(value);
 
+// A length that can be counted up to: anything else an object gives as its length is not trusted.
+const isCount = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0;
+
 // Returns a copy of the instruction, or why it cannot be one. Each of its parts is read once. The
 // size is judged before anything is copied, so an oversized instruction costs nothing, and the copy
 // is made entry by entry up to the lengths that were judged, so it is within the limit whatever the
-// object would say if asked again.
-const copyOf = (instruction: SwapInstruction | undefined): SwapInstruction | string => {
+// object would say if asked again. What is kept is text checked to be an address, flags, and bytes
+// in a buffer made here.
+const copyOf = (instruction: SwapInstruction | null | undefined): SwapInstruction | string => {
   if (instruction === undefined || instruction === null) return 'is missing';
   const { programId, accounts, data } = instruction;
-  const accountCount = accounts.length;
-  const dataLength = data.length;
-  if (!(accountCount + dataLength <= MAX_TRANSACTION_BYTES)) {
-    return 'too large to fit in a transaction';
-  }
+  const accountCount: unknown = accounts?.length;
+  const dataLength: unknown = data?.length;
+  if (!isCount(accountCount) || !isCount(dataLength)) return 'is not in the form of an instruction';
+  if (accountCount + dataLength > MAX_TRANSACTION_BYTES) return 'too large to fit in a transaction';
   // Refusals name the program, so it has to be something short enough to name.
   if (!isAddressText(programId)) return 'its program is not a Solana address';
   const accountsCopy: SwapInstructionAccount[] = [];
@@ -182,8 +186,9 @@ const copyEach = (
   most: number,
   tooMany: string,
 ): Result<SwapInstruction[], readonly InstructionViolation[]> => {
-  const count = list.length;
-  if (!(count <= most)) return one(name, tooMany);
+  const count: unknown = list?.length;
+  if (!isCount(count)) return one(name, 'is not a list');
+  if (count > most) return one(name, tooMany);
   const copies: SwapInstruction[] = [];
   for (let index = 0; index < count; index += 1) {
     const copy = copyOf(list[index]);
@@ -249,8 +254,11 @@ const takeSnapshot = (
 
   // Anything too long to be a swap is refused on its length, so a reply cannot buy itself time or
   // memory here. Each length is asked for once and the copy goes no further than that answer.
-  const tableCount = lookupTableAddresses.length;
-  if (!(tableCount <= MAX_LOOKUP_TABLES)) {
+  const tableCount: unknown = lookupTableAddresses?.length;
+  const otherCount: unknown = otherInstructions?.length;
+  if (!isCount(tableCount)) return one('lookup tables', 'is not a list');
+  if (!isCount(otherCount)) return one('other', 'is not a list');
+  if (tableCount > MAX_LOOKUP_TABLES) {
     return one('lookup tables', `more than ${MAX_LOOKUP_TABLES} lookup tables`);
   }
   const fees = copyEach('fee', computeBudgetInstructions, 1, 'more than one fee instruction');
@@ -286,7 +294,7 @@ const takeSnapshot = (
       cleanupInstruction: cleanup,
       quotedOutputAmount,
       lookupTableAddresses: tables,
-      carriesOtherInstructions: otherInstructions.length > 0,
+      carriesOtherInstructions: otherCount > 0,
       carriesTip: tipInstruction !== null,
     },
   });
