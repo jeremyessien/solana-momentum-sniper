@@ -23,9 +23,9 @@ import type {
 // signs a transaction, every instruction in it that names the wallet sees it as a signer. So the
 // checks go by which programs run and which accounts each one is handed.
 
-// Each new token account costs the wallet about 0.002 SOL of rent, which neither the order's floor
-// nor the fee limit bounds. Four covers a route through two other tokens when the wallet holds
-// neither end yet.
+// Each new token account costs the wallet its rent (754,475 lamports on 29 Dec 2026), which neither
+// the order's floor nor the fee limit bounds. Four covers a route through two other tokens when the
+// wallet holds neither end yet.
 export const MAX_NEW_TOKEN_ACCOUNTS = 4;
 // The new token accounts, one transfer and one recount. A longer list is refused unread.
 export const MAX_SETUP_INSTRUCTIONS = MAX_NEW_TOKEN_ACCOUNTS + 2;
