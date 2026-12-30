@@ -4,6 +4,7 @@ import { JUPITER_API_BASE_URL } from '../../shared/externalApis.js';
 import { err, ok, type Result } from '../../shared/result.js';
 import type { SwapBuild, SwapInstruction } from '../../shared/swapOrder.js';
 import type { Clock } from '../clock/clock.js';
+import { describeFetchFailure, readBodyUpTo } from '../http/boundedReply.js';
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 // The reply format this client reads. The service's default moves to "1" on 1 February 2027, so it
@@ -55,25 +56,6 @@ const buildSchema = z.looseObject({
   addressesByLookupTableAddress: z.record(addressSchema, z.array(z.string())).nullish(),
   transactionVersion: z.number(),
 });
-
-// The body as text, or undefined once it has run past the limit; the rest is then left unread.
-const readBody = async (response: Response, limit: number): Promise<string | undefined> => {
-  if (response.body === null) return '';
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > limit) {
-      void reader.cancel().catch(() => {});
-      return undefined;
-    }
-    chunks.push(value);
-  }
-  return new TextDecoder().decode(Buffer.concat(chunks));
-};
 
 export type SwapBuildRequest = {
   readonly inputMint: string;
@@ -149,13 +131,6 @@ const findMismatch = (
   return undefined;
 };
 
-// Node reports a failed fetch as "fetch failed" and keeps the reason (refused, not found) in cause.
-const describeFetchFailure = (e: unknown): string => {
-  if (!(e instanceof Error)) return String(e);
-  const cause: unknown = e.cause;
-  return cause instanceof Error ? `${e.message}: ${cause.message}` : e.message;
-};
-
 export const createJupiterBuildClient = (
   config: JupiterBuildClientConfig = {},
 ): JupiterBuildClient => {
@@ -204,7 +179,7 @@ export const createJupiterBuildClient = (
         redirect: 'error',
       });
       status = response.status;
-      body = await readBody(response, MAX_REPLY_BYTES);
+      body = await readBodyUpTo(response, MAX_REPLY_BYTES);
     } catch (e) {
       if (parentSignal.aborted) return err({ kind: 'stopped' });
       if (timeout.aborted) return err({ kind: 'timeout' });
