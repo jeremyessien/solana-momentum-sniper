@@ -70,7 +70,7 @@ It uses no event bus. That departs from the architecture document, which describ
 
 A paper fill records two figures: the amount the aggregator quoted, and the least the swap instruction itself would let the swap pay before failing instead. A quote is a promise, not a trade. A real swap could pay a little more than the quote, anything down to that floor, or fail and pay nothing.
 
-The cost figures below leave out rent. A token account the wallet does not have yet costs about 0.002 SOL the first time, which is around 1% of an $11 trade, and a route through a third token can need one for that token too.
+The cost figures below leave out rent. A token account the wallet does not have yet cost 754,475 lamports when measured on 29 December 2026 (about 0.00075 SOL, not the 0.002 SOL most documentation gives), which is around 0.4% of an $11 trade, and a route through a third token can need one for that token too.
 
 The database refuses any row whose mode is not `paper`. A later migration has to change that on purpose before a real fill can be stored.
 
@@ -105,18 +105,22 @@ An order that is refused or fails records nothing, so it can be sent again.
 - The price-impact field is a fraction despite its name: `"0.001"` is 0.1%.
 - A there-and-back swap of $11 to $300 between USDC and SOL, cbBTC or wrapped ETH cost about 0.00 to 0.02% a side before network fees and rent.
 - A route can pass through a third token, and the setup instructions then create a token account for it.
+- A swap can be simulated without a signature for any funded address. The result has the network fee already taken and lists what every account held before and after. A swap that would fail sends back no accounts.
+- Token accounts made at other times hold other amounts of lamports (2,039,280 and 2,039,754 in the recordings, and two there hold far more), so no one number can be allowed for rent.
 
 ## What comes next
 
-1. Assemble the transaction from the checked instructions with our own blockhash and our own read of the lookup tables, simulate it, and compare every change to the wallet's balances with the order. The instruction checks do not look inside the route, so this is the step that proves only the order's input is spent. The balances to compare come from the simulation's own result, the wallet's SOL included, not from the accounts the checker names.
+1. Built, not yet called by the executor: the transaction is assembled from the checked instructions with our own blockhash and our own read of the lookup tables, simulated, and the wallet's holdings before and after are compared with the order. The instruction checks do not look inside the route, so this is the step that shows only the order's input is spent. ADR-013 has the rules and what they do not cover. It is tested from seven swaps recorded on mainnet. The made-up paper wallet holds nothing to simulate with, so paper fills still pass through the instruction checks alone. Calling it from the executor needs a wallet address and a node address in the settings, and a first pass to set a tight compute unit limit.
 2. The wallet adapter with its spending limits, sending, and the record that stops a transaction being sent twice. A real order is recorded before it is sent, not after as a paper fill is.
 
-Five things have to be settled before any of that touches money:
+Seven things have to be settled before any of that touches money:
 
 - The database is opened the way the observer's is, which can lose the last write in a power cut. The record written before a transaction is sent must not be lost that way.
 - A stop signal drops the request in hand. That is harmless for a quote. A send in flight must be finished and recorded, not dropped.
 - The once-only rule here is the paper version. ADR-003, on sending a real order at most once, is still to be written, with the slice that sends.
 - The per-order selling limit is a backstop. The wallet adapter's own spending limits (ADR-001) come on top of it.
 - A refused reply is a result and a log line today. ADR-002 asks for a rejection event that counts toward the circuit breaker, and that has to exist before anything is signed.
+- Nothing limits or counts simulations that could not be judged. A third party can cause one at will, so retries need a limit and a count of their own (ADR-013).
+- Nothing keeps the wallet to one transaction in flight at a time. The next swap must not be simulated until the last one has landed or expired. ADR-013 explains what a second one in flight would open up.
 
-ADR-001 and ADR-002 govern those slices, with ADR-012 amending ADR-002 for an aggregator that hands back instructions rather than a finished transaction.
+ADR-001 and ADR-002 govern those slices, with ADR-012 amending ADR-002 for an aggregator that hands back instructions rather than a finished transaction and ADR-013 recording the simulation step.
