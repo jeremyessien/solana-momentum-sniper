@@ -52,11 +52,13 @@ Token-2022 accounts are refused for now. Every token this project trades at pres
 
 They do not look inside the route. The list of exchanges and the accounts handed to them sit after the checked positions of the swap instruction, and they differ with every reply. Real replies hand the exchanges the wallet's own SOL account, writable, and in principle a route could name another token account the wallet owns. The instruction checks bound which programs are called at the top level of the transaction and which of the wallet's accounts the fixed positions point at. The exchange programs a route calls are on no list here, and the checks do not prove that only the order's input is spent.
 
-That proof is simulation's job, and ADR-002 already requires it: the assembled transaction is simulated, and every change to the wallet's balances is compared with the order. Nothing is signed on the strength of the instruction checks alone.
+That proof is simulation's job, and ADR-002 already requires it: the assembled transaction is simulated, and every change to the wallet's balances is compared with the order. ADR-013 records how that is done. Nothing is signed on the strength of the instruction checks alone.
 
-The checker reports the wallet's token accounts named in the checked positions. That is not the list of what may change. The comparison has to take every balance the wallet owns from the simulation's own result, its SOL included, and it has to expect two things these checks allow: rent of about 0.002 SOL for each new token account, up to four, and wrapped SOL turning into plain SOL.
+The checker reports the wallet's token accounts named in the checked positions. That is not the list of what may change, and ADR-013 does not take it for one. It reads every account the assembled transaction can write to and refuses the transaction if any of them is a token account of the wallet's that the checker did not name. Two things these checks allow show up in the comparison: rent for each new token account, up to four, and wrapped SOL turning into plain SOL. Rent was 754,475 lamports an account when measured on 29 December 2026, well under the 0.002 SOL most documentation gives. ADR-013 assumes no figure for it and asks the node.
 
 The lookup tables in the reply are not trusted either. When the transaction is assembled, the tables are read from the chain through our own RPC provider, and the blockhash is ours.
+
+What is still not covered with both in place is listed in ADR-013: a program that acts differently on landing than in simulation, an account that does not exist yet when the transaction is checked, holdings under programs other than the token programs, and a node that lies.
 
 ## Consequences
 

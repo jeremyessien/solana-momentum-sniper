@@ -24,7 +24,8 @@
     "capture:pump-global-fixture": "tsx --env-file=.env scripts/capture-pump-global-fixture.ts",
     "verify:chain-detection-live": "tsx --env-file=.env scripts/verify-chain-detection-live.ts",
     "paper-sim": "tsx scripts/paper-sim.ts",
-    "capture:curve-trade-fixtures": "tsx --env-file=.env scripts/capture-curve-trade-fixtures.ts"
+    "capture:curve-trade-fixtures": "tsx --env-file=.env scripts/capture-curve-trade-fixtures.ts",
+    "capture:swap-simulation-fixture": "tsx scripts/capture-swap-simulation-fixture.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.14",
