@@ -3,12 +3,18 @@ import type {
   SwapBuildError,
 } from '../infrastructure/jupiter/jupiterBuildClient.js';
 import type { SwapOrder } from '../shared/swapOrder.js';
-import type { OrderStore, PaperFill } from './orderStore.js';
-import { verifySwapInstructions } from './verification/verifySwapInstructions.js';
+import type { FillSimulation, OrderStore, PaperFill } from './orderStore.js';
+import type { SimulateSwapOutcome } from './verification/simulateSwap.js';
+import {
+  type VerifiedSwap,
+  verifySwapInstructions,
+} from './verification/verifySwapInstructions.js';
 
 // 'rejected' means a guard refused the order as it stands (id reuse, a price outside its range,
-// instructions that are not a plain swap for this order).
-// 'failed' means the quote service or the database could not be used this time.
+// instructions that are not a plain swap for this order, a simulation that would fail or would move
+// something the order does not allow).
+// 'failed' means the quote service, the node or the database could not be used this time, or the
+// simulation could not be judged.
 // Neither records anything, so the same id can be sent again.
 export type PaperOrderOutcome =
   | { readonly kind: 'filled'; readonly fill: PaperFill }
@@ -16,11 +22,20 @@ export type PaperOrderOutcome =
   | { readonly kind: 'rejected'; readonly reason: string }
   | { readonly kind: 'failed'; readonly reason: string };
 
+export type SimulateOrder = (
+  swap: VerifiedSwap,
+  signal: AbortSignal,
+) => Promise<SimulateSwapOutcome>;
+
 export type PlacePaperOrderDeps = {
   readonly client: Pick<JupiterBuildClient, 'fetchSwapBuild'>;
   readonly store: Pick<OrderStore, 'findFill' | 'recordPaperFill'>;
   readonly nowMs: () => number;
+  // The address quotes are asked for. With `simulate`, the wallet whose swap is simulated.
   readonly taker: string;
+  // Simulates the checked swap for the taker. Undefined when the taker is not a wallet that exists
+  // on chain; a fill is then recorded from the quote and the instruction checks alone.
+  readonly simulate: SimulateOrder | undefined;
   readonly maxPriceImpactFraction: number;
   // Micro-lamports per compute unit.
   readonly maxComputeUnitPrice: bigint;
@@ -121,6 +136,38 @@ export const placePaperOrder = async (
     return { kind: 'rejected', reason: `the swap instructions were refused (${refusals})` };
   }
 
+  let simulation: FillSimulation | undefined;
+  if (deps.simulate !== undefined) {
+    const outcome = await deps.simulate(checked.value, signal);
+    if (outcome.kind === 'failed') {
+      return { kind: 'failed', reason: `the swap could not be simulated: ${outcome.reason}` };
+    }
+    if (outcome.kind === 'refused') {
+      const refusals = outcome.violations
+        .map(({ where, reason }) => `${where}: ${reason}`)
+        .join('; ');
+      return { kind: 'rejected', reason: `the simulated swap was refused (${refusals})` };
+    }
+    const { simulated } = outcome;
+    if (simulated.swap !== checked.value) {
+      return { kind: 'failed', reason: 'the simulation answered for another swap' };
+    }
+    // The ceiling holds for what the swap would pay as it does for the quote.
+    if (simulated.outputReceived > order.maximumOutputAmount) {
+      return {
+        kind: 'rejected',
+        reason: `the simulated swap pays ${simulated.outputReceived}, above the order's ceiling of ${order.maximumOutputAmount}`,
+      };
+    }
+    simulation = {
+      inputSpent: simulated.inputSpent,
+      outputReceived: simulated.outputReceived,
+      feeLamports: simulated.fee,
+      rentLamports: simulated.rentPaid,
+      slot: simulated.simulatedAtSlot,
+    };
+  }
+
   const fill: PaperFill = {
     quotedOutputAmount: checked.value.quotedOutputAmount,
     // Worked out from the swap instruction itself, not taken from the reply's summary.
@@ -128,6 +175,7 @@ export const placePaperOrder = async (
     priceImpactFraction: impact,
     routeLabels: build.routeLabels,
     filledAtMs: deps.nowMs(),
+    ...(simulation === undefined ? {} : { simulation }),
   };
   const recorded = deps.store.recordPaperFill(order, fill);
   if (recorded.kind === 'err') return databaseFailed(recorded.error);

@@ -143,6 +143,7 @@ const run = async (deps: ExecutorCliDeps): Promise<ExecutorRun> => {
               store,
               nowMs: () => deps.clock.now().getTime(),
               taker,
+              simulate: undefined,
               maxPriceImpactFraction: maxPriceImpactFraction(config),
               maxComputeUnitPrice: BigInt(config.EXECUTOR_MAX_COMPUTE_UNIT_PRICE),
             },

@@ -61,6 +61,37 @@ describe('runExecutor', () => {
     expect(everyOrderFilled(results)).toBe(true);
   });
 
+  test('a fill from a quote alone is reported without a simulation', async () => {
+    const { results } = await run(['a:1'], {});
+    expect(results[0] !== undefined && 'simulation' in results[0]).toBe(false);
+  });
+
+  test.each([
+    'filled',
+    'already_filled',
+  ] as const)('a simulated fill that is %s reports what the simulation moved, as strings', async (kind) => {
+    const fill: PaperFill = {
+      ...FILL,
+      simulation: {
+        inputSpent: 9_007_199_254_740_993n,
+        outputReceived: 9_007_199_254_740_995n,
+        feeLamports: 13_868n,
+        rentLamports: 1_508_950n,
+        slot: 487_544_650n,
+      },
+    };
+    const { results } = await run(['a:1'], { 'a:1': { kind, fill } });
+    expect(results[0]?.simulation).toStrictEqual({
+      inputSpent: '9007199254740993',
+      outputReceived: '9007199254740995',
+      feeLamports: '13868',
+      rentLamports: '1508950',
+      slot: '487544650',
+    });
+    expect(results[0]?.quotedOutputAmount).toBe('9007199254740993');
+    expect(everyOrderFilled(results)).toBe(true);
+  });
+
   test('an order that does not fill is reported and the rest still run', async () => {
     const { results, placed } = await run(['a:1', 'a:2', 'a:3'], {
       'a:1': { kind: 'failed', reason: 'the quote timed out' },

@@ -10,7 +10,22 @@ import {
 import { err, ok, type Result } from '../shared/result.js';
 import type { SwapBuild, SwapOrder } from '../shared/swapOrder.js';
 import type { PaperFill, RecordedFill } from './orderStore.js';
-import { type PlacePaperOrderDeps, placePaperOrder } from './placePaperOrder.js';
+import {
+  type PlacePaperOrderDeps,
+  placePaperOrder,
+  type SimulateOrder,
+} from './placePaperOrder.js';
+import {
+  type SimulatedSwap,
+  type SimulateSwapOutcome,
+  simulateSwap,
+} from './verification/simulateSwap.js';
+import {
+  loadSimulation,
+  type RecordedName,
+  replaying,
+} from './verification/simulationFixture.testkit.js';
+import type { VerifiedSwap } from './verification/verifySwapInstructions.js';
 
 const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 const WSOL = 'So11111111111111111111111111111111111111112';
@@ -89,6 +104,7 @@ const setup = (options: { reply?: SwapBuild | SwapBuildError; stored?: RecordedF
     },
     nowMs: () => NOW_MS,
     taker: TAKER,
+    simulate: undefined,
     maxPriceImpactFraction: 0.01,
     maxComputeUnitPrice: 200_000n,
   };
@@ -385,5 +401,253 @@ describe('when the database cannot be used', () => {
       never,
     );
     expect(outcome).toEqual({ kind: 'failed', reason });
+  });
+});
+
+describe('with a wallet to simulate for', () => {
+  const SIMULATED_OUTPUT = QUOTED - 3n;
+  const accepted = (
+    swap: VerifiedSwap,
+    over: Partial<SimulatedSwap> = {},
+  ): SimulateSwapOutcome => ({
+    kind: 'accepted',
+    simulated: {
+      swap,
+      messageBytes: new Uint8Array([1]),
+      blockhash: 'x',
+      lastValidBlockHeight: 1n,
+      computeUnitLimit: 1_400_000,
+      unitsConsumed: 130_045n,
+      fee: 5_527n,
+      simulatedAtSlot: 487_544_429n,
+      inputSpent: 10_000_000n,
+      outputReceived: SIMULATED_OUTPUT,
+      rentPaid: 754_475n,
+      ...over,
+    } as SimulatedSwap,
+  });
+  const EXPECTED_SIMULATION = {
+    inputSpent: 10_000_000n,
+    outputReceived: SIMULATED_OUTPUT,
+    feeLamports: 5_527n,
+    rentLamports: 754_475n,
+    slot: 487_544_429n,
+  };
+  const simulating = (
+    answer: (swap: VerifiedSwap) => SimulateSwapOutcome | Promise<SimulateSwapOutcome> = accepted,
+    options: Parameters<typeof setup>[0] = {},
+  ) => {
+    const world = setup(options);
+    const simulated: { swap: VerifiedSwap; signal: AbortSignal }[] = [];
+    const simulate: SimulateOrder = async (swap, signal) => {
+      simulated.push({ swap, signal });
+      return answer(swap);
+    };
+    return { ...world, deps: { ...world.deps, simulate }, simulated };
+  };
+
+  test('the checked swap is simulated once, for the taker, and what it moved is recorded', async () => {
+    const { deps, simulated, rows } = simulating();
+    const signal = new AbortController().signal;
+    const outcome = await placePaperOrder(deps, ORDER, signal);
+    const fill: PaperFill = { ...EXPECTED_FILL, simulation: EXPECTED_SIMULATION };
+    expect(outcome).toStrictEqual({ kind: 'filled', fill });
+    expect(rows.get('a:1')).toStrictEqual({ order: ORDER, fill });
+    expect(simulated).toHaveLength(1);
+    expect(simulated[0]?.signal).toBe(signal);
+    expect(simulated[0]?.swap.wallet).toBe(TAKER);
+    expect(simulated[0]?.swap.order).toEqual(ORDER);
+    expect(simulated[0]?.swap.enforcedMinimumOutput).toBe(ENFORCED_FLOOR);
+  });
+
+  test('without a simulation the fill carries none', async () => {
+    const { deps } = setup();
+    const outcome = await placePaperOrder(deps, ORDER, never);
+    expect(outcome.kind === 'filled' && 'simulation' in outcome.fill).toBe(false);
+  });
+
+  test('nothing is recorded until the simulation has answered', async () => {
+    let release: (outcome: SimulateSwapOutcome) => void = () => {};
+    let asked: VerifiedSwap | undefined;
+    const { deps, rows } = simulating(
+      (swap) =>
+        new Promise<SimulateSwapOutcome>((resolve) => {
+          asked = swap;
+          release = resolve;
+        }),
+    );
+    const placing = placePaperOrder(deps, ORDER, never);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(asked).toBeDefined();
+    expect(rows.size).toBe(0);
+    if (asked !== undefined) release(accepted(asked));
+    expect((await placing).kind).toBe('filled');
+    expect(rows.size).toBe(1);
+  });
+
+  test('a simulation that could not be judged fails the order and records nothing', async () => {
+    const { deps, rows } = simulating(() => ({
+      kind: 'failed',
+      reason: 'the node did not answer in time',
+    }));
+    expect(await placePaperOrder(deps, ORDER, never)).toEqual({
+      kind: 'failed',
+      reason: 'the swap could not be simulated: the node did not answer in time',
+    });
+    expect(rows.size).toBe(0);
+  });
+
+  test('a refused simulation rejects the order, names every refusal and records nothing', async () => {
+    const { deps, rows } = simulating(() => ({
+      kind: 'refused',
+      violations: [
+        { where: 'SOL', reason: 'changes by -9, when the least this order allows is -5' },
+        { where: 'token account X', reason: 'is closed by the swap' },
+      ],
+    }));
+    expect(await placePaperOrder(deps, ORDER, never)).toEqual({
+      kind: 'rejected',
+      reason:
+        'the simulated swap was refused (SOL: changes by -9, when the least this order allows is -5; token account X: is closed by the swap)',
+    });
+    expect(rows.size).toBe(0);
+  });
+
+  test('an answer about some other swap is not taken for this one', async () => {
+    const { deps, rows } = simulating((swap) => accepted({ ...swap }));
+    expect(await placePaperOrder(deps, ORDER, never)).toEqual({
+      kind: 'failed',
+      reason: 'the simulation answered for another swap',
+    });
+    expect(rows.size).toBe(0);
+  });
+
+  test("a simulated swap paying one unit above the order's ceiling is refused", async () => {
+    const ceiling = ORDER.maximumOutputAmount;
+    const { deps, rows } = simulating((swap) => accepted(swap, { outputReceived: ceiling + 1n }));
+    expect(await placePaperOrder(deps, ORDER, never)).toEqual({
+      kind: 'rejected',
+      reason: `the simulated swap pays ${ceiling + 1n}, above the order's ceiling of ${ceiling}`,
+    });
+    expect(rows.size).toBe(0);
+  });
+
+  test("a simulated swap paying exactly the order's ceiling fills", async () => {
+    const ceiling = ORDER.maximumOutputAmount;
+    const { deps } = simulating((swap) => accepted(swap, { outputReceived: ceiling }));
+    const outcome = await placePaperOrder(deps, ORDER, never);
+    expect(outcome.kind === 'filled' && outcome.fill.simulation?.outputReceived).toBe(ceiling);
+  });
+
+  test('a simulation that throws is not swallowed, and nothing is recorded', async () => {
+    const { deps, rows } = simulating(() => {
+      throw new Error('the node sent something nobody expected');
+    });
+    await expect(placePaperOrder(deps, ORDER, never)).rejects.toThrow(
+      'the node sent something nobody expected',
+    );
+    expect(rows.size).toBe(0);
+  });
+
+  test.each<[string, Parameters<typeof setup>[0], Partial<SwapOrder>]>([
+    ['is already filled', { stored: { order: ORDER, fill: EXPECTED_FILL } }, {}],
+    ['reuses an id', { stored: { order: ORDER, fill: EXPECTED_FILL } }, { inputAmount: 5n }],
+    ['got no quote', { reply: { kind: 'timeout' } }, {}],
+    ['is quoted below its floor', {}, { minimumOutputAmount: 167_900_000n }],
+    ['is quoted above its ceiling', {}, { maximumOutputAmount: QUOTED - 1n }],
+    ['moves the price too far', { reply: build({ priceImpactFraction: 0.02 }) }, {}],
+    ['comes with instructions for another wallet', { reply: build() }, {}],
+  ])('nothing is simulated for an order that %s', async (name, options, over) => {
+    const { deps, simulated } = simulating(accepted, options);
+    const taker = name.includes('another wallet') ? STRANGER : TAKER;
+    const outcome = await placePaperOrder({ ...deps, taker }, { ...ORDER, ...over }, never);
+    expect(outcome.kind).not.toBe('filled');
+    expect(simulated).toEqual([]);
+  });
+
+  test('a fill another run recorded while the simulation ran is the one returned', async () => {
+    const theirs: PaperFill = { ...EXPECTED_FILL, quotedOutputAmount: 167_000_000n };
+    const { deps, rows } = simulating((swap) => {
+      rows.set(ORDER.id, { order: ORDER, fill: theirs });
+      return accepted(swap);
+    });
+    expect(await placePaperOrder(deps, ORDER, never)).toEqual({
+      kind: 'already_filled',
+      fill: theirs,
+    });
+  });
+});
+
+// The quote, the instruction checks and the simulation as they ran against mainnet on 29 Dec 2026,
+// replayed through the same path an order takes.
+describe('a recorded swap, from quote to simulated fill', () => {
+  const placing = (name: RecordedName) => {
+    const recorded = loadSimulation(name);
+    const { rpc, calls } = replaying(recorded.rpc);
+    const rows = new Map<string, RecordedFill>();
+    const requests: SwapBuildRequest[] = [];
+    const client = createJupiterBuildClient({
+      fetchImpl: (async () => new Response(JSON.stringify(recorded.build))) as typeof fetch,
+    });
+    const deps: PlacePaperOrderDeps = {
+      client: {
+        fetchSwapBuild: (request, signal) => {
+          requests.push(request);
+          return client.fetchSwapBuild(request, signal);
+        },
+      },
+      store: {
+        findFill: (id) => ok(rows.get(id)),
+        recordPaperFill: (order, fill) => {
+          rows.set(order.id, { order, fill });
+          return ok('recorded');
+        },
+      },
+      nowMs: () => NOW_MS,
+      taker: recorded.wallet,
+      simulate: (swap, signal) =>
+        simulateSwap({ rpc }, swap, { computeUnitLimit: recorded.computeUnitLimit }, signal),
+      maxPriceImpactFraction: 0.01,
+      maxComputeUnitPrice: recorded.maxComputeUnitPrice,
+    };
+    return { recorded, deps, rows, calls, requests };
+  };
+
+  // The last figure is the rent for the token accounts the swap creates, in lamports.
+  test.each<[RecordedName, bigint]>([
+    ['usdc-sol', 0n],
+    ['sol-usdc', 0n],
+    ['usdc-btc', 754_475n],
+    ['btc-eth', 0n],
+    ['sol-usdc-wrapped', 0n],
+    ['usdc-eth', 754_475n],
+  ])('%s fills with the figures the node gave', async (name, rent) => {
+    const { recorded, deps, rows, calls, requests } = placing(name);
+    const outcome = await placePaperOrder(deps, recorded.order, never);
+    if (outcome.kind !== 'filled') throw new Error(JSON.stringify(outcome));
+    const figure = (name: string): bigint => BigInt(String(recorded.outcome[name]));
+    expect(outcome.fill.simulation).toStrictEqual({
+      inputSpent: figure('inputSpent'),
+      outputReceived: figure('outputReceived'),
+      feeLamports: figure('fee'),
+      rentLamports: figure('rentPaid'),
+      slot: figure('simulatedAtSlot'),
+    });
+    expect(outcome.fill.simulation?.rentLamports).toBe(rent);
+    expect(rows.get(recorded.order.id)?.fill).toStrictEqual(outcome.fill);
+    expect(requests.map((request) => request.taker)).toEqual([recorded.wallet]);
+    expect(calls.map((call) => call.body.method)).toEqual(
+      recorded.rpc.map((exchange) => exchange.request.method),
+    );
+  });
+
+  test('the swap the chain would refuse is rejected with its reason, and nothing is recorded', async () => {
+    const { recorded, deps, rows } = placing('sol-usdc-frozen');
+    const outcome = await placePaperOrder(deps, recorded.order, never);
+    expect(outcome.kind).toBe('rejected');
+    expect(outcome.kind === 'rejected' && outcome.reason).toMatch(
+      /^the simulated swap was refused \(simulation: the swap would fail: /,
+    );
+    expect(rows.size).toBe(0);
   });
 });
