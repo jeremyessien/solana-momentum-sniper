@@ -31,6 +31,13 @@ import {
   USAGE,
 } from './executorCli.js';
 import type { OrderResult } from './runExecutor.js';
+import {
+  type Exchange,
+  loadSimulation,
+  type RecordedName,
+  RPC_URL,
+  replayingFetch,
+} from './verification/simulationFixture.testkit.js';
 import { deriveTokenAccount } from './verification/verifySwapInstructions.js';
 
 // The real lock, with a moment just before it is taken where a test can act as some other program.
@@ -587,6 +594,243 @@ describe('filling orders', () => {
     expect(w.requests).toHaveLength(1);
     await w.cli([file]);
     expect(w.requests).toHaveLength(2);
+  });
+});
+
+// A swap recorded on mainnet on 29 Dec 2026, replayed through a whole run: the quote service gives
+// the recorded reply and the node gives its recorded replies in order.
+describe('with a wallet and a node in the settings', () => {
+  const NODE_HOST = new URL(RPC_URL).host;
+  const simulating = (
+    name: RecordedName,
+    options: { node?: (exchanges: readonly Exchange[]) => typeof fetch } = {},
+  ) => {
+    const recorded = loadSimulation(name);
+    const w = world();
+    const quotes: URL[] = [];
+    const node = replayingFetch(recorded.rpc);
+    const nodeFetch = options.node?.(recorded.rpc) ?? node.fetchImpl;
+    const nodeUrls: string[] = [];
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+      const asked = new URL(String(url));
+      if (asked.host === NODE_HOST) {
+        nodeUrls.push(String(url));
+        return nodeFetch(url, init);
+      }
+      quotes.push(asked);
+      return new Response(JSON.stringify(recorded.build));
+    }) as typeof fetch;
+    const { order } = recorded;
+    const env: NodeJS.ProcessEnv = {
+      ...w.env,
+      EXECUTOR_MAX_SELL_AMOUNTS: `${order.inputMint}=${order.inputAmount},${order.outputMint}=1`,
+      EXECUTOR_WALLET_ADDRESS: recorded.wallet,
+      EXECUTOR_RPC_URL: RPC_URL,
+    };
+    const file = w.orderFile({
+      id: order.id,
+      sell: order.inputMint,
+      buy: order.outputMint,
+      sellAmount: order.inputAmount.toString(),
+      minBuyAmount: order.minimumOutputAmount.toString(),
+      maxBuyAmount: order.maximumOutputAmount.toString(),
+      maxSlippageBps: order.maxSlippageBps,
+    });
+    const logged: string[] = [];
+    const cli = (args: string[], over: Partial<ExecutorCliDeps> = {}): Promise<ExecutorRun> =>
+      w.cli(args, {
+        env,
+        fetchImpl,
+        makeLogger: (level) =>
+          createLogger({ level, isDevelopment: false }, { write: (line) => logged.push(line) }),
+        ...over,
+      });
+    return { ...w, recorded, env, file, cli, quotes, nodeUrls, nodeCalls: node.calls, logged };
+  };
+  const everythingSaid = (run: ExecutorRun, logged: readonly string[]): string =>
+    `${JSON.stringify(run.output)}\n${logged.join('')}`;
+
+  test('an order is quoted for the wallet, simulated, recorded, and answered from the record on a rerun', async () => {
+    const w = simulating('usdc-sol');
+    await w.cli(['--init']);
+    // The recorded reply quotes 186,264,371 lamports and says it could settle at 185,333,050. The
+    // swap instruction's own figures give one less, and the simulation paid 185,929,806.
+    const filled = {
+      id: 'fixture:usdc-sol',
+      mode: 'paper',
+      quotedOutputAmount: '186264371',
+      worstCaseOutputAmount: '185333049',
+      priceImpactFraction: 0,
+      route: ['Meteora DLMM Pro', 'Meteora DLMM Pro', 'Dynamic Swap'],
+      filledAtMs: NOW.getTime(),
+      simulation: {
+        inputSpent: '11000000',
+        outputReceived: '185929806',
+        feeLamports: '5527',
+        rentLamports: '0',
+        slot: '487544429',
+      },
+    };
+    expect(await w.cli([w.file])).toStrictEqual({
+      exitCode: EXIT_ALL_FILLED,
+      output: { results: [{ ...filled, status: 'filled' }] },
+    });
+    expect(w.quotes.map((url) => url.searchParams.get('taker'))).toEqual([w.recorded.wallet]);
+    expect(w.nodeCalls.map((call) => call.body.method)).toEqual([
+      'getMultipleAccounts',
+      'getLatestBlockhash',
+      'getMultipleAccounts',
+      'simulateTransaction',
+      'getMinimumBalanceForRentExemption',
+    ]);
+    expect(new Set(w.nodeUrls)).toEqual(new Set([RPC_URL]));
+
+    expect(await w.cli([w.file])).toStrictEqual({
+      exitCode: EXIT_ALL_FILLED,
+      output: { results: [{ ...filled, status: 'already_filled' }] },
+    });
+    expect(w.quotes).toHaveLength(1);
+    expect(w.nodeCalls).toHaveLength(5);
+  });
+
+  test('a swap that creates a token account reports the rent it paid', async () => {
+    const w = simulating('usdc-btc');
+    await w.cli(['--init']);
+    const [result] = resultsOf(await w.cli([w.file]));
+    expect(result?.status).toBe('filled');
+    expect(result?.simulation?.rentLamports).toBe('754475');
+  });
+
+  test('the wallet is named in the log, and the node address appears nowhere', async () => {
+    const w = simulating('usdc-sol');
+    await w.cli(['--init']);
+    const run = await w.cli([w.file]);
+    expect(w.logged.join('')).toContain(w.recorded.wallet);
+    expect(w.logged.join('')).toContain('orders are simulated for this wallet');
+    expect(everythingSaid(run, w.logged)).not.toMatch(/SECRET|node\.example|api-key/);
+  });
+
+  test('a swap the chain would refuse is rejected, recorded nowhere and asked again on a rerun', async () => {
+    const w = simulating('sol-usdc-frozen');
+    await w.cli(['--init']);
+    const run = await w.cli([w.file]);
+    expect(run.exitCode).toBe(EXIT_NOT_ALL_FILLED);
+    const [result] = resultsOf(run);
+    expect(result?.status).toBe('rejected');
+    expect(result?.reason).toMatch(
+      /^the simulated swap was refused \(simulation: the swap would fail: /,
+    );
+    expect(result?.simulation).toBeUndefined();
+    expect(w.quotes).toHaveLength(1);
+
+    const later = simulating('sol-usdc-frozen');
+    const again = await later.cli([later.file], {
+      env: { ...later.env, EXECUTOR_DATABASE_PATH: w.database },
+    });
+    expect(resultsOf(again).map((each) => each.status)).toEqual(['rejected']);
+    expect(later.quotes).toHaveLength(1);
+    expect(later.nodeCalls).toHaveLength(4);
+  });
+
+  test.each<[string, () => typeof fetch, string]>([
+    [
+      'turns requests away',
+      () => (async () => new Response('slow down', { status: 429 })) as typeof fetch,
+      'the swap could not be simulated: the node is rate limiting',
+    ],
+    [
+      'answers with an error page',
+      () => (async () => new Response('<html>SECRET-KEY</html>', { status: 502 })) as typeof fetch,
+      'the swap could not be simulated: the node answered 502',
+    ],
+    [
+      'cannot be reached',
+      () =>
+        (async () => {
+          throw new TypeError(`fetch failed for ${RPC_URL}`);
+        }) as typeof fetch,
+      'the swap could not be simulated: the node could not be reached: fetch failed for [address]',
+    ],
+  ])('a node that %s fails the order, which fills on a later run', async (_name, node, reason) => {
+    const w = simulating('usdc-sol', { node });
+    await w.cli(['--init']);
+    const run = await w.cli([w.file]);
+    expect(run.exitCode).toBe(EXIT_NOT_ALL_FILLED);
+    expect(resultsOf(run)).toEqual([
+      { id: 'fixture:usdc-sol', mode: 'paper', status: 'failed', reason },
+    ]);
+    expect(everythingSaid(run, w.logged)).not.toMatch(/SECRET|node\.example|api-key/);
+
+    const later = simulating('usdc-sol');
+    const again = await later.cli([later.file], {
+      env: { ...later.env, EXECUTOR_DATABASE_PATH: w.database },
+    });
+    expect(resultsOf(again).map((result) => result.status)).toEqual(['filled']);
+  });
+
+  test('a simulation at any other compute unit limit than the widest would not match the node', async () => {
+    // The recorded node charged the fee for 1,400,000 units. The run above fills only because the
+    // executor asked for that many, so the fee it worked out is the fee the node gave.
+    const w = simulating('usdc-sol', {
+      node: (exchanges) =>
+        replayingFetch(
+          exchanges.map((exchange) =>
+            exchange.request.method === 'simulateTransaction'
+              ? {
+                  request: exchange.request,
+                  reply: exchange.reply.replace('"fee":5527', '"fee":5526'),
+                }
+              : exchange,
+          ),
+        ).fetchImpl,
+    });
+    await w.cli(['--init']);
+    expect(resultsOf(await w.cli([w.file])).map((result) => result.reason)).toEqual([
+      'the swap could not be simulated: the node charges another fee for the transaction than the one worked out here',
+    ]);
+  });
+
+  test.each([
+    ['the wallet alone', { EXECUTOR_RPC_URL: undefined }, 'EXECUTOR_RPC_URL'],
+    ['the node alone', { EXECUTOR_WALLET_ADDRESS: undefined }, 'EXECUTOR_WALLET_ADDRESS'],
+  ])('%s is a mistake in the settings, and nothing is asked', async (_name, over, missing) => {
+    const w = simulating('usdc-sol');
+    await w.cli(['--init']);
+    const run = await w.cli([w.file], { env: { ...w.env, ...over } });
+    expect(run.exitCode).toBe(EXIT_NOTHING_ATTEMPTED);
+    expect(errorsOf(run)).toHaveLength(1);
+    expect(errorsOf(run)[0]).toMatch(new RegExp(`^settings: ${missing}: is required when `));
+    expect(everythingSaid(run, w.logged)).not.toMatch(/SECRET|node\.example|api-key/);
+    expect([w.quotes, w.nodeUrls]).toEqual([[], []]);
+  });
+
+  test('a stop during the simulation fails the order and still reports it', async () => {
+    const controller = new AbortController();
+    const w = simulating('usdc-sol', {
+      node: () =>
+        (async (_url: string | URL | Request, init?: RequestInit) => {
+          controller.abort();
+          init?.signal?.throwIfAborted();
+          return new Response('{}');
+        }) as typeof fetch,
+    });
+    await w.cli(['--init']);
+    const run = await w.cli([w.file], { signal: controller.signal });
+    expect(run.exitCode).toBe(EXIT_NOT_ALL_FILLED);
+    expect(resultsOf(run).map((result) => [result.status, result.reason])).toEqual([
+      ['failed', 'the swap could not be simulated: stopped before the node answered'],
+    ]);
+  });
+});
+
+describe('without a wallet in the settings', () => {
+  test('no node is asked for anything, and the fill carries no simulation', async () => {
+    const w = world();
+    await w.cli(['--init']);
+    const [result] = resultsOf(await w.cli([w.orderFile(order('a:1'))]));
+    expect(result?.status).toBe('filled');
+    expect(result !== undefined && 'simulation' in result).toBe(false);
+    expect(w.requests.map((url) => url.host)).toEqual(['api.jup.ag']);
   });
 });
 

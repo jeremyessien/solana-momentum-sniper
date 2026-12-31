@@ -1,4 +1,6 @@
 // Fills swap orders on paper from live quotes. Holds no key: nothing is signed or sent.
+// With EXECUTOR_WALLET_ADDRESS and EXECUTOR_RPC_URL set, each swap is also simulated on that node
+// for that wallet, and a fill is recorded only when the simulation is accepted.
 //
 //   node dist/executor.js --init          make the orders database, once
 //   node dist/executor.js <order file>    fill the orders in the file

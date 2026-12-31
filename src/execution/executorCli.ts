@@ -4,12 +4,19 @@ import { generateKeyPairSigner } from '@solana/kit';
 import type { Clock } from '../infrastructure/clock/clock.js';
 import { createJupiterBuildClient } from '../infrastructure/jupiter/jupiterBuildClient.js';
 import type { Logger, LoggerConfig } from '../infrastructure/logger/logger.js';
+import { createSwapSimulationRpc } from '../infrastructure/solana/swapSimulationRpc.js';
 import { acquireProcessLock } from '../infrastructure/store/processLock.js';
-import { loadExecutorConfig, maxPriceImpactFraction } from './executorConfig.js';
+import {
+  loadExecutorConfig,
+  maxPriceImpactFraction,
+  simulationSettings,
+} from './executorConfig.js';
 import { parseOrderFile } from './orderFile.js';
 import { openOrderStore } from './orderStore.js';
-import { placePaperOrder } from './placePaperOrder.js';
+import { placePaperOrder, type SimulateOrder } from './placePaperOrder.js';
 import { everyOrderFilled, type OrderResult, runExecutor } from './runExecutor.js';
+import { MAX_COMPUTE_UNIT_LIMIT } from './verification/assembleSwapTransaction.js';
+import { simulateSwap } from './verification/simulateSwap.js';
 
 // Without a key the quote service counts five requests in any ten seconds (its reply headers, 29 Dec
 // 2026). Three seconds apart is at most four, which leaves one for a run started just before.
@@ -126,9 +133,24 @@ const run = async (deps: ExecutorCliDeps): Promise<ExecutorRun> => {
       if (creating) {
         return { exitCode: EXIT_ALL_FILLED, output: { database: databasePath, status: 'ready' } };
       }
-      // Quotes are asked for on behalf of an address made up for this run. Its private half cannot
-      // be exported and is dropped here, so nothing in this process could sign.
-      const taker = (await generateKeyPairSigner()).address;
+      const simulation = simulationSettings(config);
+      // Without a wallet in the settings, quotes are asked for on behalf of an address made up for
+      // this run. Its private half cannot be exported and is dropped here. With one, only its
+      // public address is known. Either way nothing in this process could sign.
+      const taker = simulation?.wallet ?? (await generateKeyPairSigner()).address;
+      let simulate: SimulateOrder | undefined;
+      if (simulation !== undefined) {
+        const rpc = createSwapSimulationRpc({
+          url: simulation.rpcUrl,
+          ...(deps.fetchImpl === undefined ? {} : { fetchImpl: deps.fetchImpl }),
+        });
+        // One pass at the widest limit a transaction may ask for. The fee recorded is then the most
+        // this swap could cost at the price it bids; a tighter limit belongs with sending.
+        simulate = (swap, signal) =>
+          simulateSwap({ rpc }, swap, { computeUnitLimit: MAX_COMPUTE_UNIT_LIMIT }, signal);
+        // The wallet's address is public. The node's address can carry a key and is never logged.
+        logger.info({ wallet: simulation.wallet }, 'orders are simulated for this wallet');
+      }
       const client = createJupiterBuildClient({
         baseUrl: config.JUPITER_API_BASE_URL,
         pacing: { minIntervalMs: QUOTE_PACE_MS, clock: deps.clock },
@@ -143,7 +165,7 @@ const run = async (deps: ExecutorCliDeps): Promise<ExecutorRun> => {
               store,
               nowMs: () => deps.clock.now().getTime(),
               taker,
-              simulate: undefined,
+              simulate,
               maxPriceImpactFraction: maxPriceImpactFraction(config),
               maxComputeUnitPrice: BigInt(config.EXECUTOR_MAX_COMPUTE_UNIT_PRICE),
             },
