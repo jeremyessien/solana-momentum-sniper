@@ -1,6 +1,6 @@
 # Execution: design note
 
-This covers the executor, the part that turns a swap order into a fill. It is being built in slices. So far it fills orders on paper from live quotes, checks the swap instructions that come with each quote, and holds no key.
+This covers the executor, the part that turns a swap order into a fill. It is being built in slices. So far it fills orders on paper from live quotes, checks the swap instructions that come with each quote, simulates the swap on chain when its settings name a wallet, and holds no key.
 
 ## What it does
 
@@ -33,6 +33,8 @@ Amounts are whole numbers in the token's smallest unit, written as strings so no
 
 Stdout carries exactly one JSON document: `{"results": [...]}` with one entry per order, `{"database": "...", "status": "ready"}` after `--init`, or `{"error": [...]}` when nothing was attempted or the run stopped on an error nobody expected. Logs go to stderr.
 
+A fill that was simulated carries a `simulation` entry beside the quote: `inputSpent` and `outputReceived` in each token's smallest unit, `feeLamports`, `rentLamports` and `slot`, all as strings.
+
 | Exit code | Meaning |
 |---|---|
 | 0 | every order is filled |
@@ -50,6 +52,7 @@ Settings come from the environment:
 - `EXECUTOR_MAX_PRICE_IMPACT_BPS`: optional, default 100.
 - `EXECUTOR_MAX_COMPUTE_UNIT_PRICE`: optional, the most a reply may bid for priority, in micro-lamports per compute unit. Default 200,000.
 - `JUPITER_API_BASE_URL`: optional; the bare https address of the quote service.
+- `EXECUTOR_WALLET_ADDRESS` and `EXECUTOR_RPC_URL`: optional, and given together or not at all. The wallet's public address and the https address of a node. With them set every order is simulated for that wallet before a fill is recorded. The node's address may carry a provider's key in its path or query. It is never logged and no settings error repeats it. A user name or password in it is refused, because `fetch` will not send to such an address.
 - `LOG_LEVEL`: optional.
 
 It is started without the observer's env file, because it needs none of the observer's keys.
@@ -72,6 +75,10 @@ A paper fill records two figures: the amount the aggregator quoted, and the leas
 
 The cost figures below leave out rent. A token account the wallet does not have yet cost 754,475 lamports when measured on 29 December 2026 (about 0.00075 SOL, not the 0.002 SOL most documentation gives), which is around 0.4% of an $11 trade, and a route through a third token can need one for that token too.
 
+With a wallet in the settings a fill records a third thing: what the node's simulation of the swap moved in that wallet at that moment. That is the amount spent, the amount received, the network fee and any rent paid into token accounts the swap created. It is still a paper fill. The simulation is the chain at one instant, nothing was signed, and the price can move before a real swap would land.
+
+The fee recorded is for the widest compute unit limit a transaction may ask for, 1,400,000 units, so it is the most the swap could cost at the price it bids.
+
 The database refuses any row whose mode is not `paper`. A later migration has to change that on purpose before a real fill can be stored.
 
 If a run dies after recording a fill, its report is lost but the fill is not: sending the same order again returns it.
@@ -85,7 +92,9 @@ If a run dies after recording a fill, its report is lost but the fill is not: se
 - The aggregator's own price-impact figure must be between zero and the limit. It is a second guard, not the main one.
 - A reply longer than 256 KiB is dropped at that point and never parsed. Real replies ran from 16 to 58 KB.
 - The instructions that come with the quote must be a plain swap for this order and nothing more. Each one has to match a short list of known shapes, and the price floor is read from the swap instruction's own bytes. ADR-012 has the list and the reasons. A paper fill is recorded only when they pass, with the made-up address standing in for the wallet.
-- An order id is filled at most once. A rerun returns the recorded fill and asks for no new price. The same id with different contents is refused.
+- With a wallet and a node in the settings, the checked instructions are assembled and simulated for that wallet, and what the simulation does to the wallet is compared with the order. ADR-013 has the rules. A fill is recorded only when the simulation is accepted. A swap that would fail, or would move something the order does not allow, is rejected. A simulation that could not be judged (the node did not answer, or the wallet changed while it was being checked) fails the order, which can be sent again. Each order is simulated once per run.
+- The order's ceiling applies to the simulated amount as it does to the quote.
+- An order id is filled at most once. A rerun returns the recorded fill, with its simulation if it had one, and asks for no new price and nothing of the node. The same id with different contents is refused.
 - "At most once" holds per database file, so a run never creates the database: a mistyped or moved path is an error, not a fresh start. `--init` creates it and stamps it as an orders database. It builds the file under another name and gives it its real name only once complete, so an `--init` that was interrupted can simply be run again. It will not replace a file that is already at the path, and it refuses to start while an earlier database's `-wal`, `-shm` or `-journal` file sits beside the path, because SQLite would read those into the new database. A file without the stamp is refused by a run and by `--init` alike, so an empty file or some other database is never taken over. The stamp is read from the file's first bytes before it is ever opened as a database, so a file without it is left byte for byte as it was. Anything at the path that is not a plain file is refused the same way. A path that reaches the file through a symbolic link is followed to the file itself, and a link that leads nowhere is refused. Hard links are not detected; two runs through two hard links would not share the lock, though the database would still fill each id once.
 - One run at a time per database. A second run started while one is going is turned away.
 
@@ -108,19 +117,34 @@ An order that is refused or fails records nothing, so it can be sent again.
 - A swap can be simulated without a signature for any funded address. The result has the network fee already taken and lists what every account held before and after. A swap that would fail sends back no accounts.
 - Token accounts made at other times hold other amounts of lamports (2,039,280 and 2,039,754 in the recordings, and two there hold far more), so no one number can be allowed for rent.
 
+## The simulation, run through the executor (31 Dec 2026)
+
+Tried against the public mainnet node for a funded address this project does not control. A simulation needs no signature, so nothing here could move that address's funds.
+
+- Two runs of seven orders each: USDC to SOL, cbBTC and wrapped ETH, SOL to USDC, cbBTC to USDC from a wallet that held no cbBTC, and one with a ceiling far below the price. Nine orders were simulated and filled. Two were rejected by the simulation because the swap would have failed on chain, two at the quote, and one by the instruction checks for a route through the newer token program.
+- Counting a trial of 18 simulations made just before, 21 accepted simulations paid between 0.06% less and 0.014% more than the quote.
+- A simulation is five requests to the node and took 0.8 to 1.6 s. The node turned none away, in bursts of five with no pause between them.
+- The fee at the widest limit was 7,848 to 19,000 lamports, which is a bid of about 2,000 to 10,000 micro-lamports a unit.
+- A swap into a token the wallet did not hold yet paid 754,475 lamports of rent for the new account. One route created two.
+- One simulation in the trial could not be judged: the address is somebody's busy wallet and it moved between the read and the simulation.
+- The same instructions simulated three times a few seconds apart used up to 9% more or fewer compute units from one time to the next.
+- A wallet that holds nothing is rejected (`InvalidAccountForFee`). A node that cannot be reached, or one that answers with an error, fails the order and it fills on a later run. A stop signal mid-run still gives every order a result.
+- A copy of the database the deployed build had written, with 12 fills in it, opened with this build, gained the new table and kept every fill. An earlier build then refuses that database, so a deployment moves forward only.
+
 ## What comes next
 
-1. Built, not yet called by the executor: the transaction is assembled from the checked instructions with our own blockhash and our own read of the lookup tables, simulated, and the wallet's holdings before and after are compared with the order. The instruction checks do not look inside the route, so this is the step that shows only the order's input is spent. ADR-013 has the rules and what they do not cover. It is tested from seven swaps recorded on mainnet. The made-up paper wallet holds nothing to simulate with, so paper fills still pass through the instruction checks alone. Calling it from the executor needs a wallet address and a node address in the settings, and a first pass to set a tight compute unit limit.
-2. The wallet adapter with its spending limits, sending, and the record that stops a transaction being sent twice. A real order is recorded before it is sent, not after as a paper fill is.
+1. The wallet adapter with its spending limits, sending, and the record that stops a transaction being sent twice. A real order is recorded before it is sent, not after as a paper fill is.
+2. A tight compute unit limit, taken from a first simulation. At the prices bid on 31 December it would save under 0.01% of an $11 trade, so it is not about cost. A transaction that asks for 1,400,000 units is harder to fit in a block, which matters once transactions are sent. The limit needs a margin above what a simulation used, for the 9% measured above.
 
-Seven things have to be settled before any of that touches money:
+Eight things have to be settled before any of that touches money:
 
 - The database is opened the way the observer's is, which can lose the last write in a power cut. The record written before a transaction is sent must not be lost that way.
 - A stop signal drops the request in hand. That is harmless for a quote. A send in flight must be finished and recorded, not dropped.
 - The once-only rule here is the paper version. ADR-003, on sending a real order at most once, is still to be written, with the slice that sends.
 - The per-order selling limit is a backstop. The wallet adapter's own spending limits (ADR-001) come on top of it.
 - A refused reply is a result and a log line today. ADR-002 asks for a rejection event that counts toward the circuit breaker, and that has to exist before anything is signed.
-- Nothing limits or counts simulations that could not be judged. A third party can cause one at will, so retries need a limit and a count of their own (ADR-013).
+- Nothing counts simulations that could not be judged. A third party can cause one at will. The executor tries each order once per run, so it does not retry, but whatever sends the orders can, and a count toward the circuit breaker has to exist (ADR-013).
+- Nothing caps the rent a swap may pay. It is bounded at four new token accounts by the instruction checks and reported with the fill, and on a small trade four accounts would be a large share of it.
 - Nothing keeps the wallet to one transaction in flight at a time. The next swap must not be simulated until the last one has landed or expired. ADR-013 explains what a second one in flight would open up.
 
 ADR-001 and ADR-002 govern those slices, with ADR-012 amending ADR-002 for an aggregator that hands back instructions rather than a finished transaction and ADR-013 recording the simulation step.

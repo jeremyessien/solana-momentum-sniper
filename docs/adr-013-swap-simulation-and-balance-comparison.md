@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted, 29 December 2026. This ADR carries out the simulation step that ADR-002 requires, for the flow ADR-012 set up, where the aggregator hands back instructions and the transaction is assembled here. It is built and tested but not yet called by the executor: a paper wallet that does not exist on chain cannot be simulated, so paper fills keep passing through the instruction checks alone until there is a funded wallet.
+Accepted, 29 December 2026. This ADR carries out the simulation step that ADR-002 requires, for the flow ADR-012 set up, where the aggregator hands back instructions and the transaction is assembled here. When it was accepted nothing called it: a paper wallet that does not exist on chain cannot be simulated, so paper fills passed through the instruction checks alone.
+
+Since 31 December 2026 the executor calls it for every order when its settings name a wallet and a node, and records a fill only when the result is accepted. Without those settings paper fills pass through the instruction checks alone, as before. `docs/execution-design-note.md` has what was measured through the executor.
 
 ## Context
 
