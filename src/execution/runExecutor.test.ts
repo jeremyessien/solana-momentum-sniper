@@ -63,7 +63,9 @@ describe('runExecutor', () => {
 
   test('a fill from a quote alone is reported without a simulation', async () => {
     const { results } = await run(['a:1'], {});
-    expect(results[0] !== undefined && 'simulation' in results[0]).toBe(false);
+    const [result] = results;
+    if (result?.status !== 'filled') throw new Error(JSON.stringify(results));
+    expect('simulation' in result).toBe(false);
   });
 
   test.each([

@@ -626,6 +626,8 @@ describe('with a wallet and a node in the settings', () => {
       EXECUTOR_MAX_SELL_AMOUNTS: `${order.inputMint}=${order.inputAmount},${order.outputMint}=1`,
       EXECUTOR_WALLET_ADDRESS: recorded.wallet,
       EXECUTOR_RPC_URL: RPC_URL,
+      // The most that is ever logged, so a leak at any level shows.
+      LOG_LEVEL: 'debug',
     };
     const file = w.orderFile({
       id: order.id,
@@ -811,9 +813,10 @@ describe('without a wallet in the settings', () => {
   test('no node is asked for anything, and the fill carries no simulation', async () => {
     const w = world();
     await w.cli(['--init']);
-    const [result] = resultsOf(await w.cli([w.orderFile(order('a:1'))]));
-    expect(result?.status).toBe('filled');
-    expect(result !== undefined && 'simulation' in result).toBe(false);
+    const run = await w.cli([w.orderFile(order('a:1'))]);
+    const [result] = resultsOf(run);
+    if (result?.status !== 'filled') throw new Error(JSON.stringify(run.output));
+    expect('simulation' in result).toBe(false);
     expect(w.requests.map((url) => url.host)).toEqual(['api.jup.ag']);
   });
 });

@@ -480,9 +480,8 @@ describe('order store', () => {
     const { store } = fresh();
     store.recordPaperFill(ORDER, FILL);
     const found = store.findFill('a:1');
-    expect(
-      found.kind === 'ok' && found.value !== undefined && 'simulation' in found.value.fill,
-    ).toBe(false);
+    if (found.kind !== 'ok' || found.value === undefined) throw new Error(JSON.stringify(found));
+    expect('simulation' in found.value.fill).toBe(false);
     store.close();
   });
 
@@ -512,9 +511,10 @@ describe('order store', () => {
     store.recordPaperFill({ ...ORDER, id: 'a:3' }, { ...FILL, simulation: other });
     const read = (id: string): unknown => {
       const found = store.findFill(id);
-      return found.kind === 'ok' ? found.value?.fill.simulation : found.error;
+      if (found.kind !== 'ok' || found.value === undefined) throw new Error(JSON.stringify(found));
+      return found.value.fill.simulation ?? 'none';
     };
-    expect([read('a:1'), read('a:2'), read('a:3')]).toStrictEqual([SIMULATION, undefined, other]);
+    expect([read('a:1'), read('a:2'), read('a:3')]).toStrictEqual([SIMULATION, 'none', other]);
     store.close();
   });
 

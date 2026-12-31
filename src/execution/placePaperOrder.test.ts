@@ -406,6 +406,8 @@ describe('when the database cannot be used', () => {
 
 describe('with a wallet to simulate for', () => {
   const SIMULATED_OUTPUT = QUOTED - 3n;
+  // Not the order's amount, so a fill that copied the order instead of the simulation would show.
+  const SIMULATED_SPEND = ORDER.inputAmount - 10n;
   const accepted = (
     swap: VerifiedSwap,
     over: Partial<SimulatedSwap> = {},
@@ -420,14 +422,14 @@ describe('with a wallet to simulate for', () => {
       unitsConsumed: 130_045n,
       fee: 5_527n,
       simulatedAtSlot: 487_544_429n,
-      inputSpent: 10_000_000n,
+      inputSpent: SIMULATED_SPEND,
       outputReceived: SIMULATED_OUTPUT,
       rentPaid: 754_475n,
       ...over,
     } as SimulatedSwap,
   });
   const EXPECTED_SIMULATION = {
-    inputSpent: 10_000_000n,
+    inputSpent: SIMULATED_SPEND,
     outputReceived: SIMULATED_OUTPUT,
     feeLamports: 5_527n,
     rentLamports: 754_475n,
@@ -463,24 +465,27 @@ describe('with a wallet to simulate for', () => {
   test('without a simulation the fill carries none', async () => {
     const { deps } = setup();
     const outcome = await placePaperOrder(deps, ORDER, never);
-    expect(outcome.kind === 'filled' && 'simulation' in outcome.fill).toBe(false);
+    if (outcome.kind !== 'filled') throw new Error(JSON.stringify(outcome));
+    expect('simulation' in outcome.fill).toBe(false);
   });
 
   test('nothing is recorded until the simulation has answered', async () => {
     let release: (outcome: SimulateSwapOutcome) => void = () => {};
-    let asked: VerifiedSwap | undefined;
+    let wasAsked: (swap: VerifiedSwap) => void = () => {};
+    const asked = new Promise<VerifiedSwap>((resolve) => {
+      wasAsked = resolve;
+    });
     const { deps, rows } = simulating(
       (swap) =>
         new Promise<SimulateSwapOutcome>((resolve) => {
-          asked = swap;
           release = resolve;
+          wasAsked(swap);
         }),
     );
     const placing = placePaperOrder(deps, ORDER, never);
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    expect(asked).toBeDefined();
+    const swap = await asked;
     expect(rows.size).toBe(0);
-    if (asked !== undefined) release(accepted(asked));
+    release(accepted(swap));
     expect((await placing).kind).toBe('filled');
     expect(rows.size).toBe(1);
   });
