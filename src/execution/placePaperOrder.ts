@@ -3,16 +3,16 @@ import type {
   SwapBuildError,
 } from '../infrastructure/jupiter/jupiterBuildClient.js';
 import type { SwapOrder } from '../shared/swapOrder.js';
-import type { FillSimulation, OrderStore, PaperFill } from './orderStore.js';
+import type { FillSimulation, OrderStore, PaperFill, RecordedFill } from './orderStore.js';
 import type { SimulateSwapOutcome } from './verification/simulateSwap.js';
 import {
   type VerifiedSwap,
   verifySwapInstructions,
 } from './verification/verifySwapInstructions.js';
 
-// 'rejected' means a guard refused the order as it stands (id reuse, a price outside its range,
-// instructions that are not a plain swap for this order, a simulation that would fail or would move
-// something the order does not allow).
+// 'rejected' means a guard refused the order as it stands (id reuse, an id filled earlier without
+// a simulation for this wallet, a price outside its range, instructions that are not a plain swap
+// for this order, a simulation that would fail or would move something the order does not allow).
 // 'failed' means the quote service, the node or the database could not be used this time, or the
 // simulation could not be judged.
 // Neither records anything, so the same id can be sent again.
@@ -27,21 +27,26 @@ export type SimulateOrder = (
   signal: AbortSignal,
 ) => Promise<SimulateSwapOutcome>;
 
+// Who a swap is priced and checked for. A stand-in is an address nobody holds: its swap could not
+// be simulated, so a fill is recorded from the quote and the instruction checks alone. A wallet
+// comes with the means to simulate, and no fill is recorded for it without an accepted simulation.
+export type OrderTaker =
+  | { readonly kind: 'stand_in'; readonly address: string }
+  | { readonly kind: 'wallet'; readonly address: string; readonly simulate: SimulateOrder };
+
 export type PlacePaperOrderDeps = {
   readonly client: Pick<JupiterBuildClient, 'fetchSwapBuild'>;
   readonly store: Pick<OrderStore, 'findFill' | 'recordPaperFill'>;
   readonly nowMs: () => number;
-  // The address quotes are asked for. With `simulate`, the wallet whose swap is simulated.
-  readonly taker: string;
-  // Simulates the checked swap for the taker. Undefined when the taker is not a wallet that exists
-  // on chain; a fill is then recorded from the quote and the instruction checks alone.
-  readonly simulate: SimulateOrder | undefined;
+  readonly taker: OrderTaker;
   readonly maxPriceImpactFraction: number;
   // Micro-lamports per compute unit.
   readonly maxComputeUnitPrice: bigint;
 };
 
 const ID_REUSED = 'this order id was already used for a different order';
+const NOT_SIMULATED_FOR_WALLET =
+  'this order id was already filled without a simulation for this wallet';
 
 const sameOrder = (a: SwapOrder, b: SwapOrder): boolean =>
   a.inputMint === b.inputMint &&
@@ -70,6 +75,21 @@ const describeBuildError = (error: SwapBuildError): string => {
   }
 };
 
+// An id is filled once, so a fill on record is the answer. For a wallet it only counts when it was
+// simulated for that wallet: a fill from a quote alone, or one simulated for another wallet, says
+// nothing about what this wallet's swap would do.
+const answerFromRecord = (
+  recorded: RecordedFill,
+  order: SwapOrder,
+  taker: OrderTaker,
+): PaperOrderOutcome => {
+  if (!sameOrder(recorded.order, order)) return { kind: 'rejected', reason: ID_REUSED };
+  if (taker.kind === 'wallet' && recorded.fill.simulation?.wallet !== taker.address) {
+    return { kind: 'rejected', reason: NOT_SIMULATED_FOR_WALLET };
+  }
+  return { kind: 'already_filled', fill: recorded.fill };
+};
+
 const databaseFailed = (message: string): PaperOrderOutcome => ({
   kind: 'failed',
   reason: `the orders database could not be used: ${message}`,
@@ -82,11 +102,7 @@ export const placePaperOrder = async (
 ): Promise<PaperOrderOutcome> => {
   const earlier = deps.store.findFill(order.id);
   if (earlier.kind === 'err') return databaseFailed(earlier.error);
-  if (earlier.value !== undefined) {
-    return sameOrder(earlier.value.order, order)
-      ? { kind: 'already_filled', fill: earlier.value.fill }
-      : { kind: 'rejected', reason: ID_REUSED };
-  }
+  if (earlier.value !== undefined) return answerFromRecord(earlier.value, order, deps.taker);
 
   const built = await deps.client.fetchSwapBuild(
     {
@@ -94,7 +110,7 @@ export const placePaperOrder = async (
       outputMint: order.outputMint,
       inputAmount: order.inputAmount,
       slippageBps: order.maxSlippageBps,
-      taker: deps.taker,
+      taker: deps.taker.address,
     },
     signal,
   );
@@ -128,7 +144,7 @@ export const placePaperOrder = async (
   const checked = await verifySwapInstructions({
     order,
     build,
-    wallet: deps.taker,
+    wallet: deps.taker.address,
     maxComputeUnitPrice: deps.maxComputeUnitPrice,
   });
   if (checked.kind === 'err') {
@@ -137,8 +153,8 @@ export const placePaperOrder = async (
   }
 
   let simulation: FillSimulation | undefined;
-  if (deps.simulate !== undefined) {
-    const outcome = await deps.simulate(checked.value, signal);
+  if (deps.taker.kind === 'wallet') {
+    const outcome = await deps.taker.simulate(checked.value, signal);
     if (outcome.kind === 'failed') {
       return { kind: 'failed', reason: `the swap could not be simulated: ${outcome.reason}` };
     }
@@ -160,10 +176,12 @@ export const placePaperOrder = async (
       };
     }
     simulation = {
+      wallet: checked.value.wallet,
       inputSpent: simulated.inputSpent,
       outputReceived: simulated.outputReceived,
       feeLamports: simulated.fee,
       rentLamports: simulated.rentPaid,
+      unitsConsumed: simulated.unitsConsumed,
       slot: simulated.simulatedAtSlot,
     };
   }
@@ -187,7 +205,5 @@ export const placePaperOrder = async (
   if (raced.value === undefined) {
     return { kind: 'failed', reason: 'the fill could not be recorded' };
   }
-  return sameOrder(raced.value.order, order)
-    ? { kind: 'already_filled', fill: raced.value.fill }
-    : { kind: 'rejected', reason: ID_REUSED };
+  return answerFromRecord(raced.value, order, deps.taker);
 };

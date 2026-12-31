@@ -75,10 +75,12 @@ describe('runExecutor', () => {
     const fill: PaperFill = {
       ...FILL,
       simulation: {
+        wallet: '2SGBHU73wogxaVfXdvWQ3KSBFwGNiFann5kfZsMh5v9K',
         inputSpent: 9_007_199_254_740_993n,
         outputReceived: 9_007_199_254_740_995n,
         feeLamports: 13_868n,
         rentLamports: 1_508_950n,
+        unitsConsumed: 157_683n,
         slot: 487_544_650n,
       },
     };
@@ -88,6 +90,7 @@ describe('runExecutor', () => {
       outputReceived: '9007199254740995',
       feeLamports: '13868',
       rentLamports: '1508950',
+      unitsConsumed: '157683',
       slot: '487544650',
     });
     expect(results[0]?.quotedOutputAmount).toBe('9007199254740993');

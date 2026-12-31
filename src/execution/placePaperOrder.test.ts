@@ -9,7 +9,7 @@ import {
 } from '../infrastructure/jupiter/jupiterBuildClient.js';
 import { err, ok, type Result } from '../shared/result.js';
 import type { SwapBuild, SwapOrder } from '../shared/swapOrder.js';
-import type { PaperFill, RecordedFill } from './orderStore.js';
+import type { FillSimulation, PaperFill, RecordedFill } from './orderStore.js';
 import {
   type PlacePaperOrderDeps,
   placePaperOrder,
@@ -103,8 +103,7 @@ const setup = (options: { reply?: SwapBuild | SwapBuildError; stored?: RecordedF
       },
     },
     nowMs: () => NOW_MS,
-    taker: TAKER,
-    simulate: undefined,
+    taker: { kind: 'stand_in', address: TAKER },
     maxPriceImpactFraction: 0.01,
     maxComputeUnitPrice: 200_000n,
   };
@@ -293,7 +292,11 @@ describe('instructions that are not a plain swap for this order', () => {
 
   test('instructions built for another wallet are refused', async () => {
     const { deps, rows } = setup();
-    const outcome = await placePaperOrder({ ...deps, taker: STRANGER }, ORDER, never);
+    const outcome = await placePaperOrder(
+      { ...deps, taker: { kind: 'stand_in', address: STRANGER } },
+      ORDER,
+      never,
+    );
     expect(outcome.kind).toBe('rejected');
     expect(outcome.kind === 'rejected' && outcome.reason).toContain(
       'the swap instructions were refused (',
@@ -428,13 +431,16 @@ describe('with a wallet to simulate for', () => {
       ...over,
     } as SimulatedSwap,
   });
-  const EXPECTED_SIMULATION = {
+  const EXPECTED_SIMULATION: FillSimulation = {
+    wallet: TAKER,
     inputSpent: SIMULATED_SPEND,
     outputReceived: SIMULATED_OUTPUT,
     feeLamports: 5_527n,
     rentLamports: 754_475n,
+    unitsConsumed: 130_045n,
     slot: 487_544_429n,
   };
+  const SIMULATED_FILL: PaperFill = { ...EXPECTED_FILL, simulation: EXPECTED_SIMULATION };
   const simulating = (
     answer: (swap: VerifiedSwap) => SimulateSwapOutcome | Promise<SimulateSwapOutcome> = accepted,
     options: Parameters<typeof setup>[0] = {},
@@ -445,16 +451,19 @@ describe('with a wallet to simulate for', () => {
       simulated.push({ swap, signal });
       return answer(swap);
     };
-    return { ...world, deps: { ...world.deps, simulate }, simulated };
+    const forWallet = (address: string): PlacePaperOrderDeps => ({
+      ...world.deps,
+      taker: { kind: 'wallet', address, simulate },
+    });
+    return { ...world, deps: forWallet(TAKER), forWallet, simulated };
   };
 
   test('the checked swap is simulated once, for the taker, and what it moved is recorded', async () => {
     const { deps, simulated, rows } = simulating();
     const signal = new AbortController().signal;
     const outcome = await placePaperOrder(deps, ORDER, signal);
-    const fill: PaperFill = { ...EXPECTED_FILL, simulation: EXPECTED_SIMULATION };
-    expect(outcome).toStrictEqual({ kind: 'filled', fill });
-    expect(rows.get('a:1')).toStrictEqual({ order: ORDER, fill });
+    expect(outcome).toStrictEqual({ kind: 'filled', fill: SIMULATED_FILL });
+    expect(rows.get('a:1')).toStrictEqual({ order: ORDER, fill: SIMULATED_FILL });
     expect(simulated).toHaveLength(1);
     expect(simulated[0]?.signal).toBe(signal);
     expect(simulated[0]?.swap.wallet).toBe(TAKER);
@@ -555,31 +564,83 @@ describe('with a wallet to simulate for', () => {
   });
 
   test.each<[string, Parameters<typeof setup>[0], Partial<SwapOrder>]>([
-    ['is already filled', { stored: { order: ORDER, fill: EXPECTED_FILL } }, {}],
-    ['reuses an id', { stored: { order: ORDER, fill: EXPECTED_FILL } }, { inputAmount: 5n }],
+    ['is already filled', { stored: { order: ORDER, fill: SIMULATED_FILL } }, {}],
+    ['was filled from a quote alone', { stored: { order: ORDER, fill: EXPECTED_FILL } }, {}],
+    ['reuses an id', { stored: { order: ORDER, fill: SIMULATED_FILL } }, { inputAmount: 5n }],
     ['got no quote', { reply: { kind: 'timeout' } }, {}],
     ['is quoted below its floor', {}, { minimumOutputAmount: 167_900_000n }],
     ['is quoted above its ceiling', {}, { maximumOutputAmount: QUOTED - 1n }],
     ['moves the price too far', { reply: build({ priceImpactFraction: 0.02 }) }, {}],
     ['comes with instructions for another wallet', { reply: build() }, {}],
   ])('nothing is simulated for an order that %s', async (name, options, over) => {
-    const { deps, simulated } = simulating(accepted, options);
-    const taker = name.includes('another wallet') ? STRANGER : TAKER;
-    const outcome = await placePaperOrder({ ...deps, taker }, { ...ORDER, ...over }, never);
+    const { forWallet, simulated } = simulating(accepted, options);
+    const deps = forWallet(name.includes('another wallet') ? STRANGER : TAKER);
+    const outcome = await placePaperOrder(deps, { ...ORDER, ...over }, never);
     expect(outcome.kind).not.toBe('filled');
     expect(simulated).toEqual([]);
   });
 
+  test('a fill simulated for this wallet earlier is returned, and nothing is asked again', async () => {
+    const { deps, requests, simulated } = simulating(accepted, {
+      stored: { order: ORDER, fill: SIMULATED_FILL },
+    });
+    expect(await placePaperOrder(deps, ORDER, never)).toStrictEqual({
+      kind: 'already_filled',
+      fill: SIMULATED_FILL,
+    });
+    expect(requests).toEqual([]);
+    expect(simulated).toEqual([]);
+  });
+
+  const NOT_FOR_THIS_WALLET = {
+    kind: 'rejected',
+    reason: 'this order id was already filled without a simulation for this wallet',
+  };
+
+  test.each<[string, PaperFill]>([
+    ['from a quote alone', EXPECTED_FILL],
+    [
+      'for another wallet',
+      { ...EXPECTED_FILL, simulation: { ...EXPECTED_SIMULATION, wallet: STRANGER } },
+    ],
+  ])('an id filled earlier %s is rejected, and stays as it was recorded', async (_name, fill) => {
+    const { deps, requests, simulated, rows } = simulating(accepted, {
+      stored: { order: ORDER, fill },
+    });
+    expect(await placePaperOrder(deps, ORDER, never)).toEqual(NOT_FOR_THIS_WALLET);
+    expect(requests).toEqual([]);
+    expect(simulated).toEqual([]);
+    expect(rows.get(ORDER.id)).toStrictEqual({ order: ORDER, fill });
+  });
+
+  test('a run with no wallet is given a fill that was simulated earlier, as recorded', async () => {
+    const { deps, requests } = setup({ stored: { order: ORDER, fill: SIMULATED_FILL } });
+    expect(await placePaperOrder(deps, ORDER, never)).toStrictEqual({
+      kind: 'already_filled',
+      fill: SIMULATED_FILL,
+    });
+    expect(requests).toEqual([]);
+  });
+
   test('a fill another run recorded while the simulation ran is the one returned', async () => {
-    const theirs: PaperFill = { ...EXPECTED_FILL, quotedOutputAmount: 167_000_000n };
+    const theirs: PaperFill = { ...SIMULATED_FILL, quotedOutputAmount: 167_000_000n };
     const { deps, rows } = simulating((swap) => {
       rows.set(ORDER.id, { order: ORDER, fill: theirs });
       return accepted(swap);
     });
-    expect(await placePaperOrder(deps, ORDER, never)).toEqual({
+    expect(await placePaperOrder(deps, ORDER, never)).toStrictEqual({
       kind: 'already_filled',
       fill: theirs,
     });
+  });
+
+  test('a fill from a quote alone that another run recorded meanwhile is not passed off as simulated', async () => {
+    const { deps, rows } = simulating((swap) => {
+      rows.set(ORDER.id, { order: ORDER, fill: EXPECTED_FILL });
+      return accepted(swap);
+    });
+    expect(await placePaperOrder(deps, ORDER, never)).toEqual(NOT_FOR_THIS_WALLET);
+    expect(rows.get(ORDER.id)).toStrictEqual({ order: ORDER, fill: EXPECTED_FILL });
   });
 });
 
@@ -609,9 +670,12 @@ describe('a recorded swap, from quote to simulated fill', () => {
         },
       },
       nowMs: () => NOW_MS,
-      taker: recorded.wallet,
-      simulate: (swap, signal) =>
-        simulateSwap({ rpc }, swap, { computeUnitLimit: recorded.computeUnitLimit }, signal),
+      taker: {
+        kind: 'wallet',
+        address: recorded.wallet,
+        simulate: (swap, signal) =>
+          simulateSwap({ rpc }, swap, { computeUnitLimit: recorded.computeUnitLimit }, signal),
+      },
       maxPriceImpactFraction: 0.01,
       maxComputeUnitPrice: recorded.maxComputeUnitPrice,
     };
@@ -632,10 +696,12 @@ describe('a recorded swap, from quote to simulated fill', () => {
     if (outcome.kind !== 'filled') throw new Error(JSON.stringify(outcome));
     const figure = (name: string): bigint => BigInt(String(recorded.outcome[name]));
     expect(outcome.fill.simulation).toStrictEqual({
+      wallet: recorded.wallet,
       inputSpent: figure('inputSpent'),
       outputReceived: figure('outputReceived'),
       feeLamports: figure('fee'),
       rentLamports: figure('rentPaid'),
+      unitsConsumed: figure('unitsConsumed'),
       slot: figure('simulatedAtSlot'),
     });
     expect(outcome.fill.simulation?.rentLamports).toBe(rent);

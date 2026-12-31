@@ -11,12 +11,15 @@ export type OrderResult = {
   readonly route?: readonly string[];
   readonly filledAtMs?: number;
   // Present when the fill was simulated for a wallet: what the simulation moved, in each token's
-  // smallest unit, and what it cost in lamports.
+  // smallest unit, and what it cost in lamports. The wallet is not repeated here, because results
+  // are logged: in a run that names a wallet, a fill is only reported when it was simulated for
+  // that wallet, and the database says which wallet each one was for.
   readonly simulation?: {
     readonly inputSpent: string;
     readonly outputReceived: string;
     readonly feeLamports: string;
     readonly rentLamports: string;
+    readonly unitsConsumed: string;
     readonly slot: string;
   };
   readonly reason?: string;
@@ -50,6 +53,7 @@ const toResult = (order: SwapOrder, outcome: PaperOrderOutcome): OrderResult => 
             outputReceived: simulation.outputReceived.toString(),
             feeLamports: simulation.feeLamports.toString(),
             rentLamports: simulation.rentLamports.toString(),
+            unitsConsumed: simulation.unitsConsumed.toString(),
             slot: simulation.slot.toString(),
           },
         }),

@@ -80,11 +80,14 @@ const FILL: PaperFill = {
   routeLabels: ['Whirlpool', 'BisonFi'],
   filledAtMs: 1_798_537_000_123,
 };
+const WALLET = '2SGBHU73wogxaVfXdvWQ3KSBFwGNiFann5kfZsMh5v9K';
 const SIMULATION: FillSimulation = {
+  wallet: WALLET,
   inputSpent: 9_007_199_254_740_993n,
   outputReceived: 9_007_199_254_740_997n,
   feeLamports: 13_868n,
   rentLamports: 1_508_950n,
+  unitsConsumed: 157_683n,
   slot: 487_544_650n,
 };
 const SIMULATED: PaperFill = { ...FILL, simulation: SIMULATION };
@@ -507,7 +510,13 @@ describe('order store', () => {
     const { store } = fresh();
     store.recordPaperFill(ORDER, SIMULATED);
     store.recordPaperFill({ ...ORDER, id: 'a:2' }, FILL);
-    const other: FillSimulation = { ...SIMULATION, outputReceived: 5n, rentLamports: 0n };
+    const other: FillSimulation = {
+      ...SIMULATION,
+      wallet: 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN',
+      outputReceived: 5n,
+      rentLamports: 0n,
+      unitsConsumed: 0n,
+    };
     store.recordPaperFill({ ...ORDER, id: 'a:3' }, { ...FILL, simulation: other });
     const read = (id: string): unknown => {
       const found = store.findFill(id);
@@ -550,7 +559,10 @@ describe('order store', () => {
     ['nothing received', { outputReceived: 0n }],
     ['no fee', { feeLamports: 0n }],
     ['rent below zero', { rentLamports: -1n }],
+    ['units below zero', { unitsConsumed: -1n }],
     ['a slot below zero', { slot: -1n }],
+    ['no wallet', { wallet: '' }],
+    ['a wallet too long to be an address', { wallet: 'A'.repeat(45) }],
     ['an amount too large for the database', { outputReceived: LARGEST + 1n }],
   ])('a simulation with %s is refused and leaves no order or fill behind', (_name, over) => {
     const { store, path } = fresh();
@@ -750,10 +762,12 @@ describe('the schema itself', () => {
 
   const SIMULATION_ROW = {
     order_id: 'x',
+    wallet: WALLET,
     input_spent: 1n,
     output_received: 1n,
     fee_lamports: 5000n,
     rent_lamports: 0n,
+    units_consumed: 0n,
     simulated_at_slot: 0n,
   };
   const withFill = (): Database.Database => {
@@ -785,7 +799,10 @@ describe('the schema itself', () => {
     ['output_received', 0n],
     ['fee_lamports', 0n],
     ['rent_lamports', -1n],
+    ['units_consumed', -1n],
     ['simulated_at_slot', -1n],
+    ['wallet', 'A'.repeat(31)],
+    ['wallet', 'A'.repeat(45)],
   ])('refuses a simulation whose %s is %s', (column, value) => {
     const raw = withFill();
     expect(() =>
@@ -799,6 +816,7 @@ describe('the schema itself', () => {
     ['output_received'],
     ['fee_lamports'],
     ['rent_lamports'],
+    ['units_consumed'],
     ['simulated_at_slot'],
   ])('refuses a simulation with no %s, or with text for it', (column) => {
     const raw = withFill();
@@ -808,6 +826,25 @@ describe('the schema itself', () => {
     expect(() =>
       insertRow(raw, 'swap_fill_simulations', { ...SIMULATION_ROW, [column]: 'many' }),
     ).toThrow(/cannot store TEXT value in INTEGER column/);
+    raw.close();
+  });
+
+  // The shortest and the longest a Solana address can be written.
+  test.each([
+    ['11111111111111111111111111111111'],
+    ['JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN4'],
+  ])('accepts a simulation for the wallet %s', (wallet) => {
+    const raw = withFill();
+    expect([32, 44]).toContain(wallet.length);
+    expect(insertRow(raw, 'swap_fill_simulations', { ...SIMULATION_ROW, wallet }).changes).toBe(1);
+    raw.close();
+  });
+
+  test('refuses a simulation with no wallet', () => {
+    const raw = withFill();
+    expect(() =>
+      insertRow(raw, 'swap_fill_simulations', { ...SIMULATION_ROW, wallet: null }),
+    ).toThrow(/NOT NULL constraint failed/);
     raw.close();
   });
 

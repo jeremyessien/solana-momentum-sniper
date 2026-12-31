@@ -9,7 +9,7 @@ import { acquireProcessLock } from '../infrastructure/store/processLock.js';
 import { loadExecutorConfig, maxPriceImpactFraction } from './executorConfig.js';
 import { parseOrderFile } from './orderFile.js';
 import { openOrderStore } from './orderStore.js';
-import { placePaperOrder, type SimulateOrder } from './placePaperOrder.js';
+import { type OrderTaker, placePaperOrder } from './placePaperOrder.js';
 import { everyOrderFilled, type OrderResult, runExecutor } from './runExecutor.js';
 import { MAX_COMPUTE_UNIT_LIMIT } from './verification/assembleSwapTransaction.js';
 import { simulateSwap } from './verification/simulateSwap.js';
@@ -130,22 +130,33 @@ const run = async (deps: ExecutorCliDeps): Promise<ExecutorRun> => {
         return { exitCode: EXIT_ALL_FILLED, output: { database: databasePath, status: 'ready' } };
       }
       const { simulation } = config;
-      // Without a wallet in the settings, quotes are asked for on behalf of an address made up for
-      // this run. Its private half cannot be exported and is dropped here. With one, only its
-      // public address is known. Either way nothing in this process could sign.
-      const taker = simulation?.wallet ?? (await generateKeyPairSigner()).address;
-      let simulate: SimulateOrder | undefined;
-      if (simulation !== undefined) {
+      let taker: OrderTaker;
+      if (simulation === undefined) {
+        // Quotes are asked for on behalf of an address made up for this run. Its private half
+        // cannot be exported and is dropped here, so nothing in this process could sign.
+        taker = { kind: 'stand_in', address: (await generateKeyPairSigner()).address };
+        logger.info('orders are filled from quotes alone; nothing is simulated');
+      } else {
+        // Only the wallet's public address is known here, so nothing in this process could sign.
         const rpc = createSwapSimulationRpc({
           url: simulation.rpcUrl,
           ...(deps.fetchImpl === undefined ? {} : { fetchImpl: deps.fetchImpl }),
         });
-        // One pass at the widest limit a transaction may ask for. The fee recorded is then the most
-        // this swap could cost at the price it bids; a tighter limit belongs with sending.
-        simulate = (swap, signal) =>
-          simulateSwap({ rpc }, swap, { computeUnitLimit: MAX_COMPUTE_UNIT_LIMIT }, signal);
-        // The wallet's address is public. The node's address can carry a key and is never logged.
-        logger.info({ wallet: simulation.wallet }, 'orders are simulated for this wallet');
+        taker = {
+          kind: 'wallet',
+          address: simulation.wallet,
+          // One pass at the widest limit a transaction may ask for. The fee recorded is then the
+          // most this swap could cost at the price it bids; a tighter limit belongs with sending.
+          simulate: (swap, signal) =>
+            simulateSwap({ rpc }, swap, { computeUnitLimit: MAX_COMPUTE_UNIT_LIMIT }, signal),
+        };
+        // Enough of the address to tell wallets apart. The node's address can carry a key and is
+        // never logged at all.
+        const { wallet } = simulation;
+        logger.info(
+          { wallet: `${wallet.slice(0, 4)}…${wallet.slice(-4)}` },
+          'orders are simulated for this wallet',
+        );
       }
       const client = createJupiterBuildClient({
         baseUrl: config.JUPITER_API_BASE_URL,
@@ -161,7 +172,6 @@ const run = async (deps: ExecutorCliDeps): Promise<ExecutorRun> => {
               store,
               nowMs: () => deps.clock.now().getTime(),
               taker,
-              simulate,
               maxPriceImpactFraction: maxPriceImpactFraction(config),
               maxComputeUnitPrice: BigInt(config.EXECUTOR_MAX_COMPUTE_UNIT_PRICE),
             },

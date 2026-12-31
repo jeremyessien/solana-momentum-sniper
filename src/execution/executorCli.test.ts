@@ -670,6 +670,7 @@ describe('with a wallet and a node in the settings', () => {
         outputReceived: '185929806',
         feeLamports: '5527',
         rentLamports: '0',
+        unitsConsumed: '130045',
         slot: '487544429',
       },
     };
@@ -709,13 +710,85 @@ describe('with a wallet and a node in the settings', () => {
     expect(result?.simulation?.rentLamports).toBe('754475');
   });
 
-  test('the wallet is named in the log, and the node address appears nowhere', async () => {
+  test('the log names the wallet in short, and the node address appears nowhere at any level', async () => {
     const w = simulating('usdc-sol');
     await w.cli(['--init']);
     const run = await w.cli([w.file]);
-    expect(w.logged.join('')).toContain(w.recorded.wallet);
-    expect(w.logged.join('')).toContain('orders are simulated for this wallet');
+    const { wallet } = w.recorded;
+    const said = w.logged.join('');
+    expect(said).toContain('orders are simulated for this wallet');
+    expect(said).toContain(`"wallet":"${wallet.slice(0, 4)}…${wallet.slice(-4)}"`);
+    expect(said).not.toContain(wallet);
+    expect(w.logged.some((line) => JSON.parse(line).level === 20)).toBe(true);
     expect(everythingSaid(run, w.logged)).not.toMatch(/SECRET|node\.example|api-key/);
+  });
+
+  const NOT_FOR_THIS_WALLET =
+    'this order id was already filled without a simulation for this wallet';
+
+  test("a rerun that names another wallet is not given the first wallet's fill", async () => {
+    const w = simulating('usdc-sol');
+    await w.cli(['--init']);
+    expect((await w.cli([w.file])).exitCode).toBe(EXIT_ALL_FILLED);
+
+    const later = simulating('usdc-sol');
+    const run = await later.cli([later.file], {
+      env: {
+        ...later.env,
+        EXECUTOR_DATABASE_PATH: w.database,
+        EXECUTOR_WALLET_ADDRESS: 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN',
+      },
+    });
+    expect(run).toStrictEqual({
+      exitCode: EXIT_NOT_ALL_FILLED,
+      output: {
+        results: [
+          {
+            id: 'fixture:usdc-sol',
+            mode: 'paper',
+            status: 'rejected',
+            reason: NOT_FOR_THIS_WALLET,
+          },
+        ],
+      },
+    });
+    expect([later.quotes, later.nodeUrls]).toEqual([[], []]);
+  });
+
+  test('an id filled from a quote alone is not passed off as simulated once a wallet is named', async () => {
+    const plain = world();
+    await plain.cli(['--init']);
+    const file = plain.orderFile(order('a:1'));
+    expect(resultsOf(await plain.cli([file])).map((result) => result.status)).toEqual(['filled']);
+
+    const later = simulating('usdc-sol');
+    const run = await later.cli([file], {
+      env: {
+        ...plain.env,
+        EXECUTOR_WALLET_ADDRESS: later.recorded.wallet,
+        EXECUTOR_RPC_URL: RPC_URL,
+      },
+    });
+    expect(run).toStrictEqual({
+      exitCode: EXIT_NOT_ALL_FILLED,
+      output: {
+        results: [{ id: 'a:1', mode: 'paper', status: 'rejected', reason: NOT_FOR_THIS_WALLET }],
+      },
+    });
+    expect([later.quotes, later.nodeUrls]).toEqual([[], []]);
+  });
+
+  test('a later run with no wallet is given the simulated fill as it was recorded', async () => {
+    const w = simulating('usdc-sol');
+    await w.cli(['--init']);
+    const [first] = resultsOf(await w.cli([w.file]));
+    const run = await w.cli([w.file], {
+      env: { ...w.env, EXECUTOR_WALLET_ADDRESS: undefined, EXECUTOR_RPC_URL: undefined },
+    });
+    expect(run.exitCode).toBe(EXIT_ALL_FILLED);
+    expect(resultsOf(run)).toStrictEqual([{ ...first, status: 'already_filled' }]);
+    expect(resultsOf(run)[0]?.simulation?.outputReceived).toBe('185929806');
+    expect(w.quotes).toHaveLength(1);
   });
 
   test('a misspelt setting stops the run instead of quietly filling from quotes alone', async () => {
@@ -831,14 +904,20 @@ describe('with a wallet and a node in the settings', () => {
 });
 
 describe('without a wallet in the settings', () => {
-  test('no node is asked for anything, and the fill carries no simulation', async () => {
+  test('no node is asked for anything, the fill carries no simulation, and the log says so', async () => {
     const w = world();
     await w.cli(['--init']);
-    const run = await w.cli([w.orderFile(order('a:1'))]);
+    const logged: string[] = [];
+    const run = await w.cli([w.orderFile(order('a:1'))], {
+      makeLogger: (level) =>
+        createLogger({ level, isDevelopment: false }, { write: (line) => logged.push(line) }),
+    });
     const [result] = resultsOf(run);
     if (result?.status !== 'filled') throw new Error(JSON.stringify(run.output));
     expect('simulation' in result).toBe(false);
     expect(w.requests.map((url) => url.host)).toEqual(['api.jup.ag']);
+    expect(logged.join('')).toContain('orders are filled from quotes alone; nothing is simulated');
+    expect(logged.join('')).not.toContain('orders are simulated for this wallet');
   });
 });
 
