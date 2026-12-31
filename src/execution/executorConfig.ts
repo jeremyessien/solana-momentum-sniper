@@ -9,6 +9,18 @@ const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost']);
 // A token amount fits a signed 64-bit database column.
 const MAX_STORABLE_AMOUNT = (1n << 63n) - 1n;
 
+// The address as a URL when it is https, or http on this machine. Otherwise what is wrong with it,
+// in words that never repeat the address.
+const parseWebAddress = (value: string): URL | string => {
+  const url = URL.canParse(value) ? new URL(value) : undefined;
+  if (url === undefined) return 'not a web address';
+  const local = url.protocol === 'http:' && LOCAL_HOSTS.has(url.hostname);
+  if (url.protocol !== 'https:' && !local) {
+    return 'must be https (http is accepted for this machine only)';
+  }
+  return url;
+};
+
 const required = (name: string) =>
   z.string({ error: `${name} is required` }).min(1, `${name} is required`);
 
@@ -75,24 +87,20 @@ const ConfigSchema = z.object({
     .string()
     .default(JUPITER_API_BASE_URL)
     .transform((value, ctx) => {
-      const url = URL.canParse(value) ? new URL(value) : undefined;
-      const local = url?.protocol === 'http:' && LOCAL_HOSTS.has(url.hostname);
-      let message: string | undefined;
-      if (url === undefined) {
-        message = 'not a web address';
-      } else if (url.protocol !== 'https:' && !local) {
-        message = 'must be https (http is accepted for this machine only)';
-      } else if (
-        url.username !== '' ||
-        url.password !== '' ||
-        url.pathname !== '/' ||
-        url.search !== '' ||
-        url.hash !== ''
-      ) {
-        message = 'must be the address alone, with no path, query or sign-in';
-      }
-      if (url === undefined || message !== undefined) {
-        ctx.addIssue({ code: 'custom', message: message ?? '' });
+      const url = parseWebAddress(value);
+      const bare =
+        typeof url !== 'string' &&
+        url.username === '' &&
+        url.password === '' &&
+        url.pathname === '/' &&
+        url.search === '' &&
+        url.hash === '';
+      if (typeof url === 'string' || !bare) {
+        const message =
+          typeof url === 'string'
+            ? url
+            : 'must be the address alone, with no path, query or sign-in';
+        ctx.addIssue({ code: 'custom', message });
         return z.NEVER;
       }
       return url.origin;
@@ -110,64 +118,77 @@ const ConfigSchema = z.object({
     .optional()
     .transform((value, ctx) => {
       if (value === undefined) return undefined;
-      const url = URL.canParse(value) ? new URL(value) : undefined;
-      const local = url?.protocol === 'http:' && LOCAL_HOSTS.has(url.hostname);
-      let message: string | undefined;
-      if (url === undefined) {
-        message = 'not a web address';
-      } else if (url.protocol !== 'https:' && !local) {
-        message = 'must be https (http is accepted for this machine only)';
-      } else if (url.username !== '' || url.password !== '') {
-        // fetch refuses an address with a sign-in in it, so every request would fail.
-        message = 'must not carry a user name or password; a key goes in the path or the query';
-      }
-      if (url === undefined || message !== undefined) {
-        ctx.addIssue({ code: 'custom', message: message ?? '' });
+      const url = parseWebAddress(value);
+      // fetch refuses an address with a sign-in in it, so every request would fail.
+      const signedIn = typeof url !== 'string' && (url.username !== '' || url.password !== '');
+      if (typeof url === 'string' || signedIn) {
+        const message =
+          typeof url === 'string'
+            ? url
+            : 'must not carry a user name or password; a key goes in the path or the query';
+        ctx.addIssue({ code: 'custom', message });
         return z.NEVER;
       }
       return url.href;
     }),
 });
 
-const PAIRED = ['EXECUTOR_WALLET_ADDRESS', 'EXECUTOR_RPC_URL'] as const;
+const KNOWN_SETTINGS = new Set(Object.keys(ConfigSchema.shape));
 
-// A wallet with no node could not be simulated, and a node with no wallet has nothing to simulate.
-// Either one alone is a mistake in the settings, not a request to fill without simulating.
-const PairedSchema = ConfigSchema.superRefine((config, ctx) => {
-  const [wallet, node] = PAIRED;
-  for (const [given, missing] of [
-    [wallet, node],
-    [node, wallet],
-  ] as const) {
-    if (config[given] !== undefined && config[missing] === undefined) {
-      ctx.addIssue({
-        code: 'custom',
-        path: [missing],
-        message: `is required when ${given} is set`,
-      });
+// Problems that are about which settings are present, not about any one value. They are worked out
+// from the names alone, so they are reported whatever else is wrong.
+const presenceIssues = (env: NodeJS.ProcessEnv): string[] => {
+  const issues: string[] = [];
+  // A misspelt name would otherwise be passed over, and a run meant to simulate would quietly fill
+  // from quotes alone.
+  for (const name of Object.keys(env)) {
+    if (name.startsWith('EXECUTOR_') && !KNOWN_SETTINGS.has(name)) {
+      issues.push(`${name}: is not a setting the executor has`);
     }
   }
-});
+  // A wallet with no node could not be simulated, and a node with no wallet has nothing to
+  // simulate. Either one alone is a mistake, not a request to fill without simulating.
+  const given = (name: string): boolean => env[name] !== undefined;
+  const wallet = given('EXECUTOR_WALLET_ADDRESS');
+  const node = given('EXECUTOR_RPC_URL');
+  if (wallet && !node) {
+    issues.push('EXECUTOR_RPC_URL: is required when EXECUTOR_WALLET_ADDRESS is set');
+  }
+  if (node && !wallet) {
+    issues.push('EXECUTOR_WALLET_ADDRESS: is required when EXECUTOR_RPC_URL is set');
+  }
+  return issues;
+};
 
-export type ExecutorConfig = z.infer<typeof ConfigSchema>;
+export type SimulationSettings = { readonly wallet: string; readonly rpcUrl: string };
+
+type ParsedSettings = z.infer<typeof ConfigSchema>;
+
+// The wallet and the node are held as one thing, so one without the other cannot be written down.
+// Undefined when orders are filled from quotes alone.
+export type ExecutorConfig = Omit<
+  ParsedSettings,
+  'EXECUTOR_WALLET_ADDRESS' | 'EXECUTOR_RPC_URL'
+> & {
+  readonly simulation: SimulationSettings | undefined;
+};
 
 export const maxPriceImpactFraction = (config: ExecutorConfig): number =>
   config.EXECUTOR_MAX_PRICE_IMPACT_BPS / 10_000;
 
-export type SimulationSettings = { readonly wallet: string; readonly rpcUrl: string };
-
-// What is needed to simulate each order, or undefined when orders are filled from quotes alone.
-export const simulationSettings = (config: ExecutorConfig): SimulationSettings | undefined => {
-  const { EXECUTOR_WALLET_ADDRESS: wallet, EXECUTOR_RPC_URL: rpcUrl } = config;
-  return wallet === undefined || rpcUrl === undefined ? undefined : { wallet, rpcUrl };
-};
-
 export const loadExecutorConfig = (
   env: NodeJS.ProcessEnv = process.env,
 ): Result<ExecutorConfig, { readonly issues: readonly string[] }> => {
-  const result = PairedSchema.safeParse(env);
-  if (result.success) return ok(result.data);
-  return err({
-    issues: result.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`),
-  });
+  const result = ConfigSchema.safeParse(env);
+  const issues = [
+    ...(result.success
+      ? []
+      : result.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`)),
+    ...presenceIssues(env),
+  ];
+  if (!result.success || issues.length > 0) return err({ issues });
+  const { EXECUTOR_WALLET_ADDRESS: wallet, EXECUTOR_RPC_URL: rpcUrl, ...rest } = result.data;
+  // One without the other was refused above, so this is both or neither.
+  const simulation = wallet !== undefined && rpcUrl !== undefined ? { wallet, rpcUrl } : undefined;
+  return ok({ ...rest, simulation });
 };

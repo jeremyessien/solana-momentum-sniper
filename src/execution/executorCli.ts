@@ -6,11 +6,7 @@ import { createJupiterBuildClient } from '../infrastructure/jupiter/jupiterBuild
 import type { Logger, LoggerConfig } from '../infrastructure/logger/logger.js';
 import { createSwapSimulationRpc } from '../infrastructure/solana/swapSimulationRpc.js';
 import { acquireProcessLock } from '../infrastructure/store/processLock.js';
-import {
-  loadExecutorConfig,
-  maxPriceImpactFraction,
-  simulationSettings,
-} from './executorConfig.js';
+import { loadExecutorConfig, maxPriceImpactFraction } from './executorConfig.js';
 import { parseOrderFile } from './orderFile.js';
 import { openOrderStore } from './orderStore.js';
 import { placePaperOrder, type SimulateOrder } from './placePaperOrder.js';
@@ -133,7 +129,7 @@ const run = async (deps: ExecutorCliDeps): Promise<ExecutorRun> => {
       if (creating) {
         return { exitCode: EXIT_ALL_FILLED, output: { database: databasePath, status: 'ready' } };
       }
-      const simulation = simulationSettings(config);
+      const { simulation } = config;
       // Without a wallet in the settings, quotes are asked for on behalf of an address made up for
       // this run. Its private half cannot be exported and is dropped here. With one, only its
       // public address is known. Either way nothing in this process could sign.

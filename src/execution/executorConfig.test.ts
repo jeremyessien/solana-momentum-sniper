@@ -1,9 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import {
-  loadExecutorConfig,
-  maxPriceImpactFraction,
-  simulationSettings,
-} from './executorConfig.js';
+import { loadExecutorConfig, maxPriceImpactFraction } from './executorConfig.js';
 
 const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 const WSOL = 'So11111111111111111111111111111111111111112';
@@ -246,7 +242,7 @@ describe('loadExecutorConfig', () => {
   const settingsOf = (over: Record<string, string | undefined>) => {
     const loaded = loadExecutorConfig(env(over));
     if (loaded.kind !== 'ok') throw new Error(loaded.error.issues.join('; '));
-    return simulationSettings(loaded.value);
+    return loaded.value.simulation;
   };
 
   test('with no wallet and no node, orders are filled from quotes alone', () => {
@@ -344,5 +340,77 @@ describe('loadExecutorConfig', () => {
       'EXECUTOR_WALLET_ADDRESS: must be a Solana address',
       'EXECUTOR_RPC_URL: is required when EXECUTOR_WALLET_ADDRESS is set',
     ]);
+  });
+
+  // Each of these stops the rest of the settings from being read, and the missing half of the
+  // pair is still named.
+  const OTHER_PROBLEMS: [string, Record<string, string | undefined>, string][] = [
+    ['a log level that does not exist', { LOG_LEVEL: 'loud' }, 'LOG_LEVEL'],
+    ['no database path', { EXECUTOR_DATABASE_PATH: undefined }, 'EXECUTOR_DATABASE_PATH'],
+    ['a quote service with a path', { JUPITER_API_BASE_URL: 'https://a.test/x' }, 'JUPITER_API'],
+    ['a sell list that is not one', { EXECUTOR_MAX_SELL_AMOUNTS: 'lots' }, 'EXECUTOR_MAX_SELL'],
+  ];
+
+  test.each(OTHER_PROBLEMS)('a wallet with no node is told so beside %s', (_name, over, other) => {
+    const issues = issuesOf(env({ EXECUTOR_WALLET_ADDRESS: WALLET, ...over }));
+    expect(issues).toHaveLength(2);
+    expect(issues[0]?.startsWith(other)).toBe(true);
+    expect(issues[1]).toBe('EXECUTOR_RPC_URL: is required when EXECUTOR_WALLET_ADDRESS is set');
+  });
+
+  test.each(OTHER_PROBLEMS)('a node with no wallet is told so beside %s', (_name, over, other) => {
+    const issues = issuesOf(env({ EXECUTOR_RPC_URL: NODE, ...over }));
+    expect(issues).toHaveLength(2);
+    expect(issues[0]?.startsWith(other)).toBe(true);
+    expect(issues[1]).toBe('EXECUTOR_WALLET_ADDRESS: is required when EXECUTOR_RPC_URL is set');
+    expect(issues.join(' ')).not.toMatch(/SECRET|node\.example/);
+  });
+
+  test('a node that is not a web address, with no wallet, is told about both', () => {
+    expect(issuesOf(env({ EXECUTOR_RPC_URL: 'SECRET-not-an-address' }))).toEqual([
+      'EXECUTOR_RPC_URL: not a web address',
+      'EXECUTOR_WALLET_ADDRESS: is required when EXECUTOR_RPC_URL is set',
+    ]);
+  });
+});
+
+describe('a setting the executor does not have', () => {
+  test('a misspelt name is refused by name, and its value is not repeated', () => {
+    const issues = issuesOf(
+      env({
+        EXECUTOR_WALLET_ADRESS: 'SECRET-LOOKING-VALUE',
+        EXECUTOR_RPC_URI: 'https://node.example.test',
+      }),
+    );
+    expect(issues).toEqual([
+      'EXECUTOR_WALLET_ADRESS: is not a setting the executor has',
+      'EXECUTOR_RPC_URI: is not a setting the executor has',
+    ]);
+  });
+
+  test('it is reported beside whatever else is wrong', () => {
+    expect(issuesOf(env({ EXECUTOR_DRY_RUN: '1', LOG_LEVEL: 'loud' }))).toEqual([
+      expect.stringMatching(/^LOG_LEVEL: /),
+      'EXECUTOR_DRY_RUN: is not a setting the executor has',
+    ]);
+  });
+
+  test("names that are not the executor's are none of its business", () => {
+    const loaded = loadExecutorConfig(
+      env({ PATH: '/usr/bin', HOME: '/home/x', executor_lowercase: '1', MY_EXECUTOR_THING: '1' }),
+    );
+    expect(loaded.kind).toBe('ok');
+  });
+
+  test('every setting the executor has is accepted by name', () => {
+    const loaded = loadExecutorConfig(
+      env({
+        EXECUTOR_MAX_PRICE_IMPACT_BPS: '50',
+        EXECUTOR_MAX_COMPUTE_UNIT_PRICE: '1000',
+        EXECUTOR_WALLET_ADDRESS: 'AC5RDfQFmDS1deWZos921JfqscXdByf8BKHs5ACWjtW2',
+        EXECUTOR_RPC_URL: 'https://node.example.test',
+      }),
+    );
+    expect(loaded.kind).toBe('ok');
   });
 });

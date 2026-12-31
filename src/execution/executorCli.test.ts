@@ -718,6 +718,27 @@ describe('with a wallet and a node in the settings', () => {
     expect(everythingSaid(run, w.logged)).not.toMatch(/SECRET|node\.example|api-key/);
   });
 
+  test('a misspelt setting stops the run instead of quietly filling from quotes alone', async () => {
+    const w = simulating('usdc-sol');
+    await w.cli(['--init']);
+    const run = await w.cli([w.file], {
+      env: {
+        ...w.env,
+        EXECUTOR_WALLET_ADDRESS: undefined,
+        EXECUTOR_RPC_URL: undefined,
+        EXECUTOR_WALLET_ADRESS: w.recorded.wallet,
+        EXECUTOR_RPC_URI: RPC_URL,
+      },
+    });
+    expect(run.exitCode).toBe(EXIT_NOTHING_ATTEMPTED);
+    expect(errorsOf(run)).toEqual([
+      'settings: EXECUTOR_WALLET_ADRESS: is not a setting the executor has',
+      'settings: EXECUTOR_RPC_URI: is not a setting the executor has',
+    ]);
+    expect(everythingSaid(run, w.logged)).not.toMatch(/SECRET|node\.example|api-key/);
+    expect([w.quotes, w.nodeUrls]).toEqual([[], []]);
+  });
+
   test('a swap the chain would refuse is rejected, recorded nowhere and asked again on a rerun', async () => {
     const w = simulating('sol-usdc-frozen');
     await w.cli(['--init']);
