@@ -23,6 +23,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import { createLogger } from '../infrastructure/logger/logger.js';
 import type { SwapOrder } from '../shared/swapOrder.js';
 import {
+  type FillSimulation,
   ORDERS_APPLICATION_ID,
   type OrderStore,
   openOrderStore,
@@ -79,6 +80,14 @@ const FILL: PaperFill = {
   routeLabels: ['Whirlpool', 'BisonFi'],
   filledAtMs: 1_798_537_000_123,
 };
+const SIMULATION: FillSimulation = {
+  inputSpent: 9_007_199_254_740_993n,
+  outputReceived: 9_007_199_254_740_997n,
+  feeLamports: 13_868n,
+  rentLamports: 1_508_950n,
+  slot: 487_544_650n,
+};
+const SIMULATED: PaperFill = { ...FILL, simulation: SIMULATION };
 
 describe('opening', () => {
   test('a missing database is an error unless it is being created', () => {
@@ -389,6 +398,52 @@ describe('opening', () => {
     expect(opened.kind === 'err' && opened.error).toMatch(/no such table/);
   });
 
+  test('a database made before simulations were kept gains the table and keeps its fills', () => {
+    const path = join(freshDir(), 'orders.db');
+    const old = new Database(path);
+    old.exec(readFileSync(join(import.meta.dirname, 'migrations', '0001_swap_orders.sql'), 'utf8'));
+    old.exec(
+      `PRAGMA user_version = 1;
+       INSERT INTO swap_orders VALUES ('old:1', 'a', 'b', 1, 1, 1, 50, 'paper', 0);
+       INSERT INTO swap_fills VALUES ('old:1', 'paper', 7, 1, 0.5, '["Whirlpool"]', 5);`,
+    );
+    old.close();
+
+    const opened = openOrderStore({ path, logger });
+    if (opened.kind !== 'ok') throw new Error(opened.error);
+    const store = opened.value;
+    const earlier = store.findFill('old:1');
+    expect(earlier.kind === 'ok' && earlier.value?.fill).toStrictEqual({
+      quotedOutputAmount: 7n,
+      worstCaseOutputAmount: 1n,
+      priceImpactFraction: 0.5,
+      routeLabels: ['Whirlpool'],
+      filledAtMs: 5,
+    });
+    expect(store.recordPaperFill(ORDER, SIMULATED)).toEqual({ kind: 'ok', value: 'recorded' });
+    expect(store.findFill('a:1')).toStrictEqual({
+      kind: 'ok',
+      value: { order: ORDER, fill: SIMULATED },
+    });
+    store.close();
+    const raw = new Database(path);
+    expect(Number(raw.pragma('user_version', { simple: true }))).toBe(2);
+    raw.close();
+  });
+
+  test('a build from before simulations were kept refuses a database that has the table', () => {
+    const { store, path } = fresh();
+    store.close();
+    const firstOnly = join(freshDir(), 'migrations');
+    mkdirSync(firstOnly);
+    copyFileSync(
+      join(import.meta.dirname, 'migrations', '0001_swap_orders.sql'),
+      join(firstOnly, '0001_swap_orders.sql'),
+    );
+    const opened = openOrderStore({ path, logger, migrationsDir: firstOnly });
+    expect(opened.kind === 'err' && opened.error).toMatch(/version 2/);
+  });
+
   test('creating again keeps what was recorded', () => {
     const { store, path } = fresh();
     store.recordPaperFill(ORDER, FILL);
@@ -419,6 +474,98 @@ describe('order store', () => {
       value: { order: ORDER, fill: FILL },
     });
     again.value.close();
+  });
+
+  test('a fill recorded from a quote alone reads back without a simulation', () => {
+    const { store } = fresh();
+    store.recordPaperFill(ORDER, FILL);
+    const found = store.findFill('a:1');
+    expect(
+      found.kind === 'ok' && found.value !== undefined && 'simulation' in found.value.fill,
+    ).toBe(false);
+    store.close();
+  });
+
+  test('a simulated fill reads back exactly, also after the file is reopened', () => {
+    const { store, path } = fresh();
+    expect(store.recordPaperFill(ORDER, SIMULATED)).toEqual({ kind: 'ok', value: 'recorded' });
+    expect(store.findFill('a:1')).toStrictEqual({
+      kind: 'ok',
+      value: { order: ORDER, fill: SIMULATED },
+    });
+    store.close();
+
+    const again = openOrderStore({ path, logger });
+    if (again.kind !== 'ok') throw new Error(again.error);
+    expect(again.value.findFill('a:1')).toStrictEqual({
+      kind: 'ok',
+      value: { order: ORDER, fill: SIMULATED },
+    });
+    again.value.close();
+  });
+
+  test('a simulation belongs to its own fill and no other', () => {
+    const { store } = fresh();
+    store.recordPaperFill(ORDER, SIMULATED);
+    store.recordPaperFill({ ...ORDER, id: 'a:2' }, FILL);
+    const other: FillSimulation = { ...SIMULATION, outputReceived: 5n, rentLamports: 0n };
+    store.recordPaperFill({ ...ORDER, id: 'a:3' }, { ...FILL, simulation: other });
+    const read = (id: string): unknown => {
+      const found = store.findFill(id);
+      return found.kind === 'ok' ? found.value?.fill.simulation : found.error;
+    };
+    expect([read('a:1'), read('a:2'), read('a:3')]).toStrictEqual([SIMULATION, undefined, other]);
+    store.close();
+  });
+
+  test('a simulation that spent nothing, or gave some of the sold token back, is kept as it is', () => {
+    const { store } = fresh();
+    store.recordPaperFill(ORDER, { ...FILL, simulation: { ...SIMULATION, inputSpent: 0n } });
+    store.recordPaperFill(
+      { ...ORDER, id: 'a:2' },
+      { ...FILL, simulation: { ...SIMULATION, inputSpent: -3n } },
+    );
+    const read = (id: string): unknown => {
+      const found = store.findFill(id);
+      return found.kind === 'ok' ? found.value?.fill.simulation?.inputSpent : found.error;
+    };
+    expect([read('a:1'), read('a:2')]).toEqual([0n, -3n]);
+    store.close();
+  });
+
+  test('a second fill for a simulated id changes nothing, simulation included', () => {
+    const { store } = fresh();
+    store.recordPaperFill(ORDER, SIMULATED);
+    const later: PaperFill = { ...FILL, simulation: { ...SIMULATION, outputReceived: 1n } };
+    expect(store.recordPaperFill(ORDER, later)).toEqual({ kind: 'ok', value: 'already_filled' });
+    expect(store.recordPaperFill(ORDER, FILL)).toEqual({ kind: 'ok', value: 'already_filled' });
+    expect(store.findFill('a:1')).toStrictEqual({
+      kind: 'ok',
+      value: { order: ORDER, fill: SIMULATED },
+    });
+    store.close();
+  });
+
+  test.each([
+    ['nothing received', { outputReceived: 0n }],
+    ['no fee', { feeLamports: 0n }],
+    ['rent below zero', { rentLamports: -1n }],
+    ['a slot below zero', { slot: -1n }],
+    ['an amount too large for the database', { outputReceived: LARGEST + 1n }],
+  ])('a simulation with %s is refused and leaves no order or fill behind', (_name, over) => {
+    const { store, path } = fresh();
+    const refused = store.recordPaperFill(ORDER, {
+      ...FILL,
+      simulation: { ...SIMULATION, ...over },
+    });
+    expect(refused.kind).toBe('err');
+    expect(store.findFill('a:1')).toEqual({ kind: 'ok', value: undefined });
+    store.close();
+    const raw = new Database(path);
+    for (const table of ['swap_orders', 'swap_fills', 'swap_fill_simulations']) {
+      expect(raw.prepare(`SELECT count(*) AS n FROM ${table}`).get()).toEqual({ n: 0 });
+    }
+    raw.close();
   });
 
   test('a price impact of exactly zero or one reads back as a number', () => {
@@ -598,6 +745,69 @@ describe('the schema itself', () => {
     expect(() => insertRow(raw, 'swap_fills', { ...FILL_ROW, [column]: 0n })).toThrow(
       /CHECK constraint failed/,
     );
+    raw.close();
+  });
+
+  const SIMULATION_ROW = {
+    order_id: 'x',
+    input_spent: 1n,
+    output_received: 1n,
+    fee_lamports: 5000n,
+    rent_lamports: 0n,
+    simulated_at_slot: 0n,
+  };
+  const withFill = (): Database.Database => {
+    const raw = rawAfterCreate();
+    insertRow(raw, 'swap_orders', ORDER_ROW);
+    insertRow(raw, 'swap_fills', FILL_ROW);
+    return raw;
+  };
+
+  test('the simulation row used below is accepted as it stands, once', () => {
+    const raw = withFill();
+    expect(insertRow(raw, 'swap_fill_simulations', SIMULATION_ROW).changes).toBe(1);
+    expect(() => insertRow(raw, 'swap_fill_simulations', SIMULATION_ROW)).toThrow(
+      /UNIQUE constraint failed/,
+    );
+    raw.close();
+  });
+
+  test('refuses a simulation for a fill that does not exist', () => {
+    const raw = rawAfterCreate();
+    insertRow(raw, 'swap_orders', ORDER_ROW);
+    expect(() => insertRow(raw, 'swap_fill_simulations', SIMULATION_ROW)).toThrow(
+      /FOREIGN KEY constraint failed/,
+    );
+    raw.close();
+  });
+
+  test.each([
+    ['output_received', 0n],
+    ['fee_lamports', 0n],
+    ['rent_lamports', -1n],
+    ['simulated_at_slot', -1n],
+  ])('refuses a simulation whose %s is %s', (column, value) => {
+    const raw = withFill();
+    expect(() =>
+      insertRow(raw, 'swap_fill_simulations', { ...SIMULATION_ROW, [column]: value }),
+    ).toThrow(/CHECK constraint failed/);
+    raw.close();
+  });
+
+  test.each([
+    ['input_spent'],
+    ['output_received'],
+    ['fee_lamports'],
+    ['rent_lamports'],
+    ['simulated_at_slot'],
+  ])('refuses a simulation with no %s, or with text for it', (column) => {
+    const raw = withFill();
+    expect(() =>
+      insertRow(raw, 'swap_fill_simulations', { ...SIMULATION_ROW, [column]: null }),
+    ).toThrow(/NOT NULL constraint failed/);
+    expect(() =>
+      insertRow(raw, 'swap_fill_simulations', { ...SIMULATION_ROW, [column]: 'many' }),
+    ).toThrow(/cannot store TEXT value in INTEGER column/);
     raw.close();
   });
 
