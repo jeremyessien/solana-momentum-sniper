@@ -125,8 +125,8 @@ export type Call = {
   readonly body: RpcRequest;
 };
 
-// A node that gives the recorded replies in the order they were recorded.
-export const replaying = (exchanges: readonly Exchange[]) => {
+// A fetch that gives the recorded replies in the order they were recorded.
+export const replayingFetch = (exchanges: readonly Exchange[]) => {
   const calls: Call[] = [];
   const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
     const exchange = exchanges[calls.length];
@@ -137,6 +137,12 @@ export const replaying = (exchanges: readonly Exchange[]) => {
     }
     return new Response(exchange.reply);
   }) as typeof fetch;
+  return { fetchImpl, calls };
+};
+
+// A node that gives the recorded replies in the order they were recorded.
+export const replaying = (exchanges: readonly Exchange[]) => {
+  const { fetchImpl, calls } = replayingFetch(exchanges);
   return { rpc: createSwapSimulationRpc({ url: RPC_URL, fetchImpl }), calls };
 };
 

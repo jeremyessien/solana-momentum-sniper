@@ -4,12 +4,26 @@ import { generateKeyPairSigner } from '@solana/kit';
 import type { Clock } from '../infrastructure/clock/clock.js';
 import { createJupiterBuildClient } from '../infrastructure/jupiter/jupiterBuildClient.js';
 import type { Logger, LoggerConfig } from '../infrastructure/logger/logger.js';
+import { createSwapSimulationRpc } from '../infrastructure/solana/swapSimulationRpc.js';
 import { acquireProcessLock } from '../infrastructure/store/processLock.js';
 import { loadExecutorConfig, maxPriceImpactFraction } from './executorConfig.js';
 import { parseOrderFile } from './orderFile.js';
 import { openOrderStore } from './orderStore.js';
-import { placePaperOrder } from './placePaperOrder.js';
+import { type OrderTaker, placePaperOrder } from './placePaperOrder.js';
 import { everyOrderFilled, type OrderResult, runExecutor } from './runExecutor.js';
+import { MAX_COMPUTE_UNIT_LIMIT } from './verification/assembleSwapTransaction.js';
+import { simulateSwap } from './verification/simulateSwap.js';
+
+// A reason is free text and can name the wallet, one of its token accounts or a program in full: a
+// node's error message does, and so does a refusal that says which account moved. The report on
+// stdout keeps them whole. The log gets each one cut to its ends, because the standards keep whole
+// addresses out of logs.
+const ADDRESS = /[1-9A-HJ-NP-Za-km-z]{32,44}/g;
+const shortened = (address: string): string => `${address.slice(0, 4)}…${address.slice(-4)}`;
+const forTheLog = (result: OrderResult): OrderResult =>
+  result.reason === undefined
+    ? result
+    : { ...result, reason: result.reason.replace(ADDRESS, shortened) };
 
 // Without a key the quote service counts five requests in any ten seconds (its reply headers, 29 Dec
 // 2026). Three seconds apart is at most four, which leaves one for a run started just before.
@@ -126,9 +140,34 @@ const run = async (deps: ExecutorCliDeps): Promise<ExecutorRun> => {
       if (creating) {
         return { exitCode: EXIT_ALL_FILLED, output: { database: databasePath, status: 'ready' } };
       }
-      // Quotes are asked for on behalf of an address made up for this run. Its private half cannot
-      // be exported and is dropped here, so nothing in this process could sign.
-      const taker = (await generateKeyPairSigner()).address;
+      const { simulation } = config;
+      let taker: OrderTaker;
+      if (simulation === undefined) {
+        // Quotes are asked for on behalf of an address made up for this run. Its private half
+        // cannot be exported and is dropped here, so nothing in this process could sign.
+        taker = { kind: 'stand_in', address: (await generateKeyPairSigner()).address };
+        logger.info('orders are filled from quotes alone; nothing is simulated');
+      } else {
+        // Only the wallet's public address is known here, so nothing in this process could sign.
+        const rpc = createSwapSimulationRpc({
+          url: simulation.rpcUrl,
+          ...(deps.fetchImpl === undefined ? {} : { fetchImpl: deps.fetchImpl }),
+        });
+        taker = {
+          kind: 'wallet',
+          address: simulation.wallet,
+          // One pass at the widest limit a transaction may ask for. The fee recorded is then the
+          // most this swap could cost at the price it bids; a tighter limit belongs with sending.
+          simulate: (swap, signal) =>
+            simulateSwap({ rpc }, swap, { computeUnitLimit: MAX_COMPUTE_UNIT_LIMIT }, signal),
+        };
+        // Enough of the address to tell wallets apart. The node's address can carry a key and is
+        // never logged at all.
+        logger.info(
+          { wallet: shortened(simulation.wallet) },
+          'orders are simulated for this wallet',
+        );
+      }
       const client = createJupiterBuildClient({
         baseUrl: config.JUPITER_API_BASE_URL,
         pacing: { minIntervalMs: QUOTE_PACE_MS, clock: deps.clock },
@@ -151,7 +190,7 @@ const run = async (deps: ExecutorCliDeps): Promise<ExecutorRun> => {
           ),
         signal: deps.signal,
       });
-      for (const result of results) logger.info({ ...result }, 'paper order');
+      for (const result of results) logger.info({ ...forTheLog(result) }, 'paper order');
       return {
         exitCode: everyOrderFilled(results) ? EXIT_ALL_FILLED : EXIT_NOT_ALL_FILLED,
         output: { results },

@@ -10,6 +10,18 @@ export type OrderResult = {
   readonly priceImpactFraction?: number;
   readonly route?: readonly string[];
   readonly filledAtMs?: number;
+  // Present when the fill was simulated for a wallet: what the simulation moved, in each token's
+  // smallest unit, and what it cost in lamports. The wallet is not repeated here, because results
+  // are logged: in a run that names a wallet, a fill is only reported when it was simulated for
+  // that wallet, and the database says which wallet each one was for.
+  readonly simulation?: {
+    readonly inputSpent: string;
+    readonly outputReceived: string;
+    readonly feeLamports: string;
+    readonly rentLamports: string;
+    readonly unitsConsumed: string;
+    readonly slot: string;
+  };
   readonly reason?: string;
 };
 
@@ -23,6 +35,7 @@ const toResult = (order: SwapOrder, outcome: PaperOrderOutcome): OrderResult => 
   if (outcome.kind === 'rejected' || outcome.kind === 'failed') {
     return { id: order.id, mode: 'paper', status: outcome.kind, reason: outcome.reason };
   }
+  const { simulation } = outcome.fill;
   return {
     id: order.id,
     mode: 'paper',
@@ -32,6 +45,18 @@ const toResult = (order: SwapOrder, outcome: PaperOrderOutcome): OrderResult => 
     priceImpactFraction: outcome.fill.priceImpactFraction,
     route: outcome.fill.routeLabels,
     filledAtMs: outcome.fill.filledAtMs,
+    ...(simulation === undefined
+      ? {}
+      : {
+          simulation: {
+            inputSpent: simulation.inputSpent.toString(),
+            outputReceived: simulation.outputReceived.toString(),
+            feeLamports: simulation.feeLamports.toString(),
+            rentLamports: simulation.rentLamports.toString(),
+            unitsConsumed: simulation.unitsConsumed.toString(),
+            slot: simulation.slot.toString(),
+          },
+        }),
   };
 };
 
