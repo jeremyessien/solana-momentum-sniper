@@ -14,6 +14,17 @@ import { everyOrderFilled, type OrderResult, runExecutor } from './runExecutor.j
 import { MAX_COMPUTE_UNIT_LIMIT } from './verification/assembleSwapTransaction.js';
 import { simulateSwap } from './verification/simulateSwap.js';
 
+// A reason is free text and can name the wallet, one of its token accounts or a program in full: a
+// node's error message does, and so does a refusal that says which account moved. The report on
+// stdout keeps them whole. The log gets each one cut to its ends, because the standards keep whole
+// addresses out of logs.
+const ADDRESS = /[1-9A-HJ-NP-Za-km-z]{32,44}/g;
+const shortened = (address: string): string => `${address.slice(0, 4)}…${address.slice(-4)}`;
+const forTheLog = (result: OrderResult): OrderResult =>
+  result.reason === undefined
+    ? result
+    : { ...result, reason: result.reason.replace(ADDRESS, shortened) };
+
 // Without a key the quote service counts five requests in any ten seconds (its reply headers, 29 Dec
 // 2026). Three seconds apart is at most four, which leaves one for a run started just before.
 export const QUOTE_PACE_MS = 3_000;
@@ -152,9 +163,8 @@ const run = async (deps: ExecutorCliDeps): Promise<ExecutorRun> => {
         };
         // Enough of the address to tell wallets apart. The node's address can carry a key and is
         // never logged at all.
-        const { wallet } = simulation;
         logger.info(
-          { wallet: `${wallet.slice(0, 4)}…${wallet.slice(-4)}` },
+          { wallet: shortened(simulation.wallet) },
           'orders are simulated for this wallet',
         );
       }
@@ -180,7 +190,7 @@ const run = async (deps: ExecutorCliDeps): Promise<ExecutorRun> => {
           ),
         signal: deps.signal,
       });
-      for (const result of results) logger.info({ ...result }, 'paper order');
+      for (const result of results) logger.info({ ...forTheLog(result) }, 'paper order');
       return {
         exitCode: everyOrderFilled(results) ? EXIT_ALL_FILLED : EXIT_NOT_ALL_FILLED,
         output: { results },

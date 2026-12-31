@@ -651,6 +651,8 @@ describe('with a wallet and a node in the settings', () => {
   };
   const everythingSaid = (run: ExecutorRun, logged: readonly string[]): string =>
     `${JSON.stringify(run.output)}\n${logged.join('')}`;
+  // Anything long enough to be a Solana address written out in full.
+  const WHOLE_ADDRESS = /[1-9A-HJ-NP-Za-km-z]{32,}/;
 
   test('an order is quoted for the wallet, simulated, recorded, and answered from the record on a rerun', async () => {
     const w = simulating('usdc-sol');
@@ -719,8 +721,55 @@ describe('with a wallet and a node in the settings', () => {
     expect(said).toContain('orders are simulated for this wallet');
     expect(said).toContain(`"wallet":"${wallet.slice(0, 4)}…${wallet.slice(-4)}"`);
     expect(said).not.toContain(wallet);
+    expect(said).not.toMatch(WHOLE_ADDRESS);
+    expect(said).not.toContain('orders are filled from quotes alone');
     expect(w.logged.some((line) => JSON.parse(line).level === 20)).toBe(true);
     expect(everythingSaid(run, w.logged)).not.toMatch(/SECRET|node\.example|api-key/);
+  });
+
+  test('at the usual log level the run still says which wallet it simulates for', async () => {
+    const w = simulating('usdc-sol');
+    const usual = { ...w.env, LOG_LEVEL: undefined };
+    await w.cli(['--init'], { env: usual });
+    await w.cli([w.file], { env: usual });
+    const lines = w.logged.map((line) => JSON.parse(line) as { level: number; msg: string });
+    expect(lines.every((line) => line.level >= 30)).toBe(true);
+    expect(lines.map((line) => line.msg)).toContain('orders are simulated for this wallet');
+  });
+
+  test('a refusal is reported with its addresses whole and logged with each one cut short', async () => {
+    const w = simulating('sol-usdc-frozen');
+    await w.cli(['--init']);
+    const [result] = resultsOf(await w.cli([w.file]));
+    expect(result?.status).toBe('rejected');
+    expect(result?.reason).toMatch(WHOLE_ADDRESS);
+    const said = w.logged.join('');
+    expect(said).toContain('the simulated swap was refused');
+    expect(said).not.toMatch(WHOLE_ADDRESS);
+  });
+
+  test('a node error that names the wallet is reported as it came and logged without the whole address', async () => {
+    const { wallet } = loadSimulation('usdc-sol');
+    const w = simulating('usdc-sol', {
+      node: () =>
+        (async (_url: string | URL | Request, init?: RequestInit) => {
+          const { id } = JSON.parse(String(init?.body)) as { id: unknown };
+          // The second address is the shortest one there is, 32 characters.
+          const message = `Invalid param: ${wallet} is not owned by ${'1'.repeat(32)}`;
+          const error = { code: -32602, message };
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id, error }));
+        }) as typeof fetch,
+    });
+    await w.cli(['--init']);
+    const [result] = resultsOf(await w.cli([w.file]));
+    expect(result?.status).toBe('failed');
+    expect(result?.reason).toContain(wallet);
+    const said = w.logged.join('');
+    expect(said).toContain(
+      `Invalid param: ${wallet.slice(0, 4)}…${wallet.slice(-4)} is not owned by 1111…1111`,
+    );
+    expect(said).not.toContain(wallet);
+    expect(said).not.toMatch(WHOLE_ADDRESS);
   });
 
   const NOT_FOR_THIS_WALLET =
