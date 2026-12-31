@@ -395,6 +395,10 @@ describe('a setting the executor does not have', () => {
     ]);
   });
 
+  test('a name with no value is not a setting that was given', () => {
+    expect(loadExecutorConfig(env({ EXECUTOR_OLD_THING: undefined })).kind).toBe('ok');
+  });
+
   test("names that are not the executor's are none of its business", () => {
     const loaded = loadExecutorConfig(
       env({ PATH: '/usr/bin', HOME: '/home/x', executor_lowercase: '1', MY_EXECUTOR_THING: '1' }),

@@ -15,7 +15,9 @@ import {
 // for this order, a simulation that would fail or would move something the order does not allow).
 // 'failed' means the quote service, the node or the database could not be used this time, or the
 // simulation could not be judged.
-// Neither records anything, so the same id can be sent again.
+// Neither records anything. An order turned down for its price, its instructions or its simulation
+// can be sent again under the same id. One whose id is already on record gets the same answer
+// every time.
 export type PaperOrderOutcome =
   | { readonly kind: 'filled'; readonly fill: PaperFill }
   | { readonly kind: 'already_filled'; readonly fill: PaperFill }

@@ -18,6 +18,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isAddress } from '@solana/kit';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { createLogger } from '../infrastructure/logger/logger.js';
@@ -829,12 +830,13 @@ describe('the schema itself', () => {
     raw.close();
   });
 
-  // The shortest and the longest a Solana address can be written.
+  // Two real addresses, the shortest and the longest one can be written: 32 and 44 characters.
   test.each([
     ['11111111111111111111111111111111'],
-    ['JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN4'],
+    ['EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'],
   ])('accepts a simulation for the wallet %s', (wallet) => {
     const raw = withFill();
+    expect(isAddress(wallet)).toBe(true);
     expect([32, 44]).toContain(wallet.length);
     expect(insertRow(raw, 'swap_fill_simulations', { ...SIMULATION_ROW, wallet }).changes).toBe(1);
     raw.close();

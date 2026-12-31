@@ -141,8 +141,8 @@ const presenceIssues = (env: NodeJS.ProcessEnv): string[] => {
   const issues: string[] = [];
   // A misspelt name would otherwise be passed over, and a run meant to simulate would quietly fill
   // from quotes alone.
-  for (const name of Object.keys(env)) {
-    if (name.startsWith('EXECUTOR_') && !KNOWN_SETTINGS.has(name)) {
+  for (const [name, value] of Object.entries(env)) {
+    if (value !== undefined && name.startsWith('EXECUTOR_') && !KNOWN_SETTINGS.has(name)) {
       issues.push(`${name}: is not a setting the executor has`);
     }
   }

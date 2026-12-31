@@ -634,13 +634,27 @@ describe('with a wallet to simulate for', () => {
     });
   });
 
-  test('a fill from a quote alone that another run recorded meanwhile is not passed off as simulated', async () => {
+  test.each<[string, PaperFill]>([
+    ['from a quote alone', EXPECTED_FILL],
+    [
+      'for another wallet',
+      { ...EXPECTED_FILL, simulation: { ...EXPECTED_SIMULATION, wallet: STRANGER } },
+    ],
+  ])("a fill another run recorded meanwhile %s is not passed off as this wallet's", async (_name, theirs) => {
     const { deps, rows } = simulating((swap) => {
-      rows.set(ORDER.id, { order: ORDER, fill: EXPECTED_FILL });
+      rows.set(ORDER.id, { order: ORDER, fill: theirs });
       return accepted(swap);
     });
     expect(await placePaperOrder(deps, ORDER, never)).toEqual(NOT_FOR_THIS_WALLET);
-    expect(rows.get(ORDER.id)).toStrictEqual({ order: ORDER, fill: EXPECTED_FILL });
+    expect(rows.get(ORDER.id)).toStrictEqual({ order: ORDER, fill: theirs });
+  });
+
+  test('an id reused for another order is told that first, whatever its record was simulated for', async () => {
+    const { deps } = simulating(accepted, { stored: { order: ORDER, fill: EXPECTED_FILL } });
+    expect(await placePaperOrder(deps, { ...ORDER, inputAmount: 5n }, never)).toEqual({
+      kind: 'rejected',
+      reason: 'this order id was already used for a different order',
+    });
   });
 });
 
