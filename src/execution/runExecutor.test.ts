@@ -61,6 +61,42 @@ describe('runExecutor', () => {
     expect(everyOrderFilled(results)).toBe(true);
   });
 
+  test('a fill from a quote alone is reported without a simulation', async () => {
+    const { results } = await run(['a:1'], {});
+    const [result] = results;
+    if (result?.status !== 'filled') throw new Error(JSON.stringify(results));
+    expect('simulation' in result).toBe(false);
+  });
+
+  test.each([
+    'filled',
+    'already_filled',
+  ] as const)('a simulated fill that is %s reports what the simulation moved, as strings', async (kind) => {
+    const fill: PaperFill = {
+      ...FILL,
+      simulation: {
+        wallet: '2SGBHU73wogxaVfXdvWQ3KSBFwGNiFann5kfZsMh5v9K',
+        inputSpent: 9_007_199_254_740_993n,
+        outputReceived: 9_007_199_254_740_995n,
+        feeLamports: 13_868n,
+        rentLamports: 1_508_950n,
+        unitsConsumed: 157_683n,
+        slot: 487_544_650n,
+      },
+    };
+    const { results } = await run(['a:1'], { 'a:1': { kind, fill } });
+    expect(results[0]?.simulation).toStrictEqual({
+      inputSpent: '9007199254740993',
+      outputReceived: '9007199254740995',
+      feeLamports: '13868',
+      rentLamports: '1508950',
+      unitsConsumed: '157683',
+      slot: '487544650',
+    });
+    expect(results[0]?.quotedOutputAmount).toBe('9007199254740993');
+    expect(everyOrderFilled(results)).toBe(true);
+  });
+
   test('an order that does not fill is reported and the rest still run', async () => {
     const { results, placed } = await run(['a:1', 'a:2', 'a:3'], {
       'a:1': { kind: 'failed', reason: 'the quote timed out' },

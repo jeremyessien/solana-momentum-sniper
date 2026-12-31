@@ -44,7 +44,7 @@ The copying step asks for each part of the reply once, and for each list's lengt
 
 The checker also refuses an order that could not be a swap at all: the same token on both sides, an amount or a floor of zero or less, an amount larger than a token amount can be, a ceiling below the floor, a slippage limit that is not a whole number between nothing and everything. The order file rules these out already. They are checked again because this value is what gets signed for, whoever built the order.
 
-Paper fills go through the same checker with a made-up wallet address. A paper fill is recorded only when the instructions pass, so paper results also measure how often real replies would be refused.
+Paper fills go through the same checker, with a made-up wallet address or, since 31 December 2026, with the wallet named in the executor's settings when there is one. A paper fill is recorded only when the instructions pass, so paper results also measure how often real replies would be refused.
 
 Token-2022 accounts are refused for now. Every token this project trades at present uses the classic token program. Routes still pass through a token under the newer program now and then, and the reply then creates an account for it as a stop on the way. On 29 December that was 7 of 158 live replies: 2 of 48 in a fetched sample and 5 of 110 in runs of the executor. All are refused. The two orders that were sent again filled, by another route. So the cost of this rule today is that about one order in twenty-two waits for its next try. Whether to allow the wallet's own account under the newer program for a stop on the route, while keeping both ends of the order on the classic one, is left to a later decision with more of these figures.
 

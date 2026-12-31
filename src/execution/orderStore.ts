@@ -20,12 +20,29 @@ const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'migrations
 // Written into the file's header by the first migration: "MSOD".
 export const ORDERS_APPLICATION_ID = 0x4d53_4f44;
 
+// What the node's simulation of the swap moved, for a fill made on behalf of a wallet that exists.
+export type FillSimulation = {
+  readonly wallet: string;
+  // In the smallest unit of the token sold, and of the token bought.
+  readonly inputSpent: bigint;
+  readonly outputReceived: bigint;
+  readonly feeLamports: bigint;
+  // Lamports that went into token accounts the swap made for the wallet.
+  readonly rentLamports: bigint;
+  // Compute units the simulation used. The same swap uses a different number from one moment to
+  // the next, so this is a sample and not a limit.
+  readonly unitsConsumed: bigint;
+  readonly slot: bigint;
+};
+
 export type PaperFill = {
   readonly quotedOutputAmount: bigint;
   readonly worstCaseOutputAmount: bigint;
   readonly priceImpactFraction: number;
   readonly routeLabels: readonly string[];
   readonly filledAtMs: number;
+  // Absent for a fill recorded from a quote alone.
+  readonly simulation?: FillSimulation;
 };
 
 export type RecordedFill = { readonly order: SwapOrder; readonly fill: PaperFill };
@@ -54,6 +71,38 @@ type FillRow = {
   readonly price_impact_fraction: number;
   readonly route: string;
   readonly filled_at_ms: bigint;
+  // All null for a fill that was not simulated.
+  readonly wallet: string | null;
+  readonly input_spent: bigint | null;
+  readonly output_received: bigint | null;
+  readonly fee_lamports: bigint | null;
+  readonly rent_lamports: bigint | null;
+  readonly units_consumed: bigint | null;
+  readonly simulated_at_slot: bigint | null;
+};
+
+const simulationOf = (row: FillRow): FillSimulation | undefined => {
+  const {
+    wallet,
+    input_spent: inputSpent,
+    output_received: outputReceived,
+    fee_lamports: feeLamports,
+    rent_lamports: rentLamports,
+    units_consumed: unitsConsumed,
+    simulated_at_slot: slot,
+  } = row;
+  if (
+    wallet === null ||
+    inputSpent === null ||
+    outputReceived === null ||
+    feeLamports === null ||
+    rentLamports === null ||
+    unitsConsumed === null ||
+    slot === null
+  ) {
+    return undefined;
+  }
+  return { wallet, inputSpent, outputReceived, feeLamports, rentLamports, unitsConsumed, slot };
 };
 
 const attempt = <T>(action: () => T): Result<T, string> => {
@@ -135,8 +184,12 @@ const prepareStore = (db: Database.Database): OrderStore => {
     `SELECT o.id, o.input_mint, o.output_mint, o.input_amount, o.minimum_output_amount,
             o.maximum_output_amount, o.max_slippage_bps,
             f.quoted_output_amount, f.worst_case_output_amount, f.price_impact_fraction, f.route,
-            f.filled_at_ms
-       FROM swap_orders o JOIN swap_fills f ON f.order_id = o.id
+            f.filled_at_ms,
+            s.wallet, s.input_spent, s.output_received, s.fee_lamports, s.rent_lamports,
+            s.units_consumed, s.simulated_at_slot
+       FROM swap_orders o
+       JOIN swap_fills f ON f.order_id = o.id
+       LEFT JOIN swap_fill_simulations s ON s.order_id = f.order_id
       WHERE o.id = ?`,
   );
   const insertOrder = db.prepare(
@@ -152,10 +205,17 @@ const prepareStore = (db: Database.Database): OrderStore => {
         route, filled_at_ms)
      VALUES (?, 'paper', ?, ?, ?, ?, ?)`,
   );
+  const insertSimulation = db.prepare(
+    `INSERT INTO swap_fill_simulations
+       (order_id, wallet, input_spent, output_received, fee_lamports, rent_lamports,
+        units_consumed, simulated_at_slot)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
 
   const readFill = (orderId: string): RecordedFill | undefined => {
     const row = selectFill.get(orderId);
     if (row === undefined) return undefined;
+    const simulation = simulationOf(row);
     return {
       order: {
         id: row.id,
@@ -172,12 +232,13 @@ const prepareStore = (db: Database.Database): OrderStore => {
         priceImpactFraction: row.price_impact_fraction,
         routeLabels: JSON.parse(row.route) as string[],
         filledAtMs: Number(row.filled_at_ms),
+        ...(simulation === undefined ? {} : { simulation }),
       },
     };
   };
 
   // The order row's primary key is what stops a second fill: the insert changes nothing when the id
-  // is already there. Both rows go in together or not at all.
+  // is already there. The rows go in together or not at all.
   const record = db.transaction((order: SwapOrder, fill: PaperFill): boolean => {
     const inserted = insertOrder.run(
       order.id,
@@ -198,6 +259,19 @@ const prepareStore = (db: Database.Database): OrderStore => {
       JSON.stringify(fill.routeLabels),
       BigInt(fill.filledAtMs),
     );
+    const { simulation } = fill;
+    if (simulation !== undefined) {
+      insertSimulation.run(
+        order.id,
+        simulation.wallet,
+        simulation.inputSpent,
+        simulation.outputReceived,
+        simulation.feeLamports,
+        simulation.rentLamports,
+        simulation.unitsConsumed,
+        simulation.slot,
+      );
+    }
     return true;
   });
 

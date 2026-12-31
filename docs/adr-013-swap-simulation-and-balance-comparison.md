@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted, 29 December 2026. This ADR carries out the simulation step that ADR-002 requires, for the flow ADR-012 set up, where the aggregator hands back instructions and the transaction is assembled here. It is built and tested but not yet called by the executor: a paper wallet that does not exist on chain cannot be simulated, so paper fills keep passing through the instruction checks alone until there is a funded wallet.
+Accepted, 29 December 2026. This ADR carries out the simulation step that ADR-002 requires, for the flow ADR-012 set up, where the aggregator hands back instructions and the transaction is assembled here. When it was accepted nothing called it: a paper wallet that does not exist on chain cannot be simulated, so paper fills passed through the instruction checks alone.
+
+Since 31 December 2026 the executor calls it for every order when its settings name a wallet and a node, and records a fill only when the result is accepted. Without those settings paper fills pass through the instruction checks alone, as before. `docs/execution-design-note.md` has what was measured through the executor.
 
 ## Context
 
@@ -120,7 +122,7 @@ Named token accounts under the newer token program are refused, as in ADR-012.
 
 ADR-002 also asks that a buy be followed by a simulated sell of the same token, to catch a token that can be bought and not sold. That is not done here. Every token the executor accepts today is on a fixed list of established ones; the check belongs with the slice that first trades anything else.
 
-One simulation is run, at the compute unit limit the caller gives. The fee depends on that limit, so a tighter one taken from a first pass saves money on every trade. That second pass is left to the slice that sends.
+One simulation is run, at the compute unit limit the caller gives. The fee depends on that limit, so a tighter one taken from a first pass lowers it. Measured on 31 December 2026 the saving is about 0.01% of an $11 trade at most, so the reason for a tight limit is that a transaction asking for fewer units is easier to fit in a block. That second pass is left to the slice that sends.
 
 ## Consequences
 
