@@ -684,6 +684,12 @@ describe('with a wallet and a node in the settings', () => {
       'getMinimumBalanceForRentExemption',
     ]);
     expect(new Set(w.nodeUrls)).toEqual(new Set([RPC_URL]));
+    // Byte for byte what was sent when the swap was recorded: the same transaction, for the same
+    // wallet, at the widest compute unit limit.
+    expect(w.nodeCalls.map((call) => call.body)).toEqual(
+      w.recorded.rpc.map((exchange) => exchange.request),
+    );
+    expect(w.recorded.computeUnitLimit).toBe(1_400_000);
 
     expect(await w.cli([w.file])).toStrictEqual({
       exitCode: EXIT_ALL_FILLED,
@@ -766,28 +772,6 @@ describe('with a wallet and a node in the settings', () => {
       env: { ...later.env, EXECUTOR_DATABASE_PATH: w.database },
     });
     expect(resultsOf(again).map((result) => result.status)).toEqual(['filled']);
-  });
-
-  test('a simulation at any other compute unit limit than the widest would not match the node', async () => {
-    // The recorded node charged the fee for 1,400,000 units. The run above fills only because the
-    // executor asked for that many, so the fee it worked out is the fee the node gave.
-    const w = simulating('usdc-sol', {
-      node: (exchanges) =>
-        replayingFetch(
-          exchanges.map((exchange) =>
-            exchange.request.method === 'simulateTransaction'
-              ? {
-                  request: exchange.request,
-                  reply: exchange.reply.replace('"fee":5527', '"fee":5526'),
-                }
-              : exchange,
-          ),
-        ).fetchImpl,
-    });
-    await w.cli(['--init']);
-    expect(resultsOf(await w.cli([w.file])).map((result) => result.reason)).toEqual([
-      'the swap could not be simulated: the node charges another fee for the transaction than the one worked out here',
-    ]);
   });
 
   test.each([
