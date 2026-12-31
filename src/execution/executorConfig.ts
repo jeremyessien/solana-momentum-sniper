@@ -97,6 +97,56 @@ const ConfigSchema = z.object({
       }
       return url.origin;
     }),
+  // The wallet whose swaps are simulated before a fill is recorded: its public address, which is
+  // all a simulation needs. Given together with the node below, or not at all.
+  EXECUTOR_WALLET_ADDRESS: z
+    .string()
+    .optional()
+    .refine((value) => value === undefined || isAddress(value), 'must be a Solana address'),
+  // The node that simulates. The address may carry a provider's key in its path or query, so no
+  // message here repeats it.
+  EXECUTOR_RPC_URL: z
+    .string()
+    .optional()
+    .transform((value, ctx) => {
+      if (value === undefined) return undefined;
+      const url = URL.canParse(value) ? new URL(value) : undefined;
+      const local = url?.protocol === 'http:' && LOCAL_HOSTS.has(url.hostname);
+      let message: string | undefined;
+      if (url === undefined) {
+        message = 'not a web address';
+      } else if (url.protocol !== 'https:' && !local) {
+        message = 'must be https (http is accepted for this machine only)';
+      } else if (url.username !== '' || url.password !== '') {
+        // fetch refuses an address with a sign-in in it, so every request would fail.
+        message = 'must not carry a user name or password; a key goes in the path or the query';
+      }
+      if (url === undefined || message !== undefined) {
+        ctx.addIssue({ code: 'custom', message: message ?? '' });
+        return z.NEVER;
+      }
+      return url.href;
+    }),
+});
+
+const PAIRED = ['EXECUTOR_WALLET_ADDRESS', 'EXECUTOR_RPC_URL'] as const;
+
+// A wallet with no node could not be simulated, and a node with no wallet has nothing to simulate.
+// Either one alone is a mistake in the settings, not a request to fill without simulating.
+const PairedSchema = ConfigSchema.superRefine((config, ctx) => {
+  const [wallet, node] = PAIRED;
+  for (const [given, missing] of [
+    [wallet, node],
+    [node, wallet],
+  ] as const) {
+    if (config[given] !== undefined && config[missing] === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [missing],
+        message: `is required when ${given} is set`,
+      });
+    }
+  }
 });
 
 export type ExecutorConfig = z.infer<typeof ConfigSchema>;
@@ -104,10 +154,18 @@ export type ExecutorConfig = z.infer<typeof ConfigSchema>;
 export const maxPriceImpactFraction = (config: ExecutorConfig): number =>
   config.EXECUTOR_MAX_PRICE_IMPACT_BPS / 10_000;
 
+export type SimulationSettings = { readonly wallet: string; readonly rpcUrl: string };
+
+// What is needed to simulate each order, or undefined when orders are filled from quotes alone.
+export const simulationSettings = (config: ExecutorConfig): SimulationSettings | undefined => {
+  const { EXECUTOR_WALLET_ADDRESS: wallet, EXECUTOR_RPC_URL: rpcUrl } = config;
+  return wallet === undefined || rpcUrl === undefined ? undefined : { wallet, rpcUrl };
+};
+
 export const loadExecutorConfig = (
   env: NodeJS.ProcessEnv = process.env,
 ): Result<ExecutorConfig, { readonly issues: readonly string[] }> => {
-  const result = ConfigSchema.safeParse(env);
+  const result = PairedSchema.safeParse(env);
   if (result.success) return ok(result.data);
   return err({
     issues: result.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`),

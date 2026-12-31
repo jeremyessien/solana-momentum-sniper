@@ -1,5 +1,9 @@
 import { describe, expect, test } from 'vitest';
-import { loadExecutorConfig, maxPriceImpactFraction } from './executorConfig.js';
+import {
+  loadExecutorConfig,
+  maxPriceImpactFraction,
+  simulationSettings,
+} from './executorConfig.js';
 
 const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 const WSOL = 'So11111111111111111111111111111111111111112';
@@ -234,6 +238,111 @@ describe('loadExecutorConfig', () => {
       `EXECUTOR_MAX_SELL_AMOUNTS: the amount for ${USDC} must be a whole number above zero`,
       'EXECUTOR_MAX_SELL_AMOUNTS: "SOL=5" is not <token address>=<amount>',
       'JUPITER_API_BASE_URL: must be the address alone, with no path, query or sign-in',
+    ]);
+  });
+
+  const WALLET = 'AC5RDfQFmDS1deWZos921JfqscXdByf8BKHs5ACWjtW2';
+  const NODE = 'https://node.example.test/v2/SECRET-KEY?api-key=OTHER-SECRET';
+  const settingsOf = (over: Record<string, string | undefined>) => {
+    const loaded = loadExecutorConfig(env(over));
+    if (loaded.kind !== 'ok') throw new Error(loaded.error.issues.join('; '));
+    return simulationSettings(loaded.value);
+  };
+
+  test('with no wallet and no node, orders are filled from quotes alone', () => {
+    expect(settingsOf({})).toBeUndefined();
+  });
+
+  test('a wallet and a node given together turn the simulation on', () => {
+    expect(settingsOf({ EXECUTOR_WALLET_ADDRESS: WALLET, EXECUTOR_RPC_URL: NODE })).toEqual({
+      wallet: WALLET,
+      rpcUrl: NODE,
+    });
+  });
+
+  test.each([
+    ['a bare https address', 'https://node.example.test', 'https://node.example.test/'],
+    [
+      'a port and a path',
+      'https://node.example.test:8899/rpc',
+      'https://node.example.test:8899/rpc',
+    ],
+    ['http on this machine', 'http://127.0.0.1:8899', 'http://127.0.0.1:8899/'],
+    ['http on localhost', 'http://localhost:8899/', 'http://localhost:8899/'],
+  ])('accepts a node at %s', (_name, given, kept) => {
+    const settings = settingsOf({ EXECUTOR_WALLET_ADDRESS: WALLET, EXECUTOR_RPC_URL: given });
+    expect(settings?.rpcUrl).toBe(kept);
+  });
+
+  test.each([
+    [
+      'a wallet with no node',
+      { EXECUTOR_WALLET_ADDRESS: WALLET },
+      'EXECUTOR_RPC_URL: is required when EXECUTOR_WALLET_ADDRESS is set',
+    ],
+    [
+      'a node with no wallet',
+      { EXECUTOR_RPC_URL: NODE },
+      'EXECUTOR_WALLET_ADDRESS: is required when EXECUTOR_RPC_URL is set',
+    ],
+    [
+      'an empty wallet',
+      { EXECUTOR_WALLET_ADDRESS: '', EXECUTOR_RPC_URL: NODE },
+      'EXECUTOR_WALLET_ADDRESS: must be a Solana address',
+    ],
+    [
+      'a wallet that is not an address',
+      { EXECUTOR_WALLET_ADDRESS: 'my-wallet', EXECUTOR_RPC_URL: NODE },
+      'EXECUTOR_WALLET_ADDRESS: must be a Solana address',
+    ],
+    [
+      'a wallet with a space after it',
+      { EXECUTOR_WALLET_ADDRESS: `${WALLET} `, EXECUTOR_RPC_URL: NODE },
+      'EXECUTOR_WALLET_ADDRESS: must be a Solana address',
+    ],
+    [
+      'an empty node address',
+      { EXECUTOR_WALLET_ADDRESS: WALLET, EXECUTOR_RPC_URL: '' },
+      'EXECUTOR_RPC_URL: not a web address',
+    ],
+    [
+      'a node address that is not one',
+      { EXECUTOR_WALLET_ADDRESS: WALLET, EXECUTOR_RPC_URL: 'node.example.test/SECRET-KEY' },
+      'EXECUTOR_RPC_URL: not a web address',
+    ],
+    [
+      'a node over plain http',
+      { EXECUTOR_WALLET_ADDRESS: WALLET, EXECUTOR_RPC_URL: 'http://node.example.test/SECRET-KEY' },
+      'EXECUTOR_RPC_URL: must be https (http is accepted for this machine only)',
+    ],
+    [
+      'a node over a websocket',
+      { EXECUTOR_WALLET_ADDRESS: WALLET, EXECUTOR_RPC_URL: 'wss://node.example.test/SECRET-KEY' },
+      'EXECUTOR_RPC_URL: must be https (http is accepted for this machine only)',
+    ],
+    [
+      'a node address with a user name',
+      { EXECUTOR_WALLET_ADDRESS: WALLET, EXECUTOR_RPC_URL: 'https://SECRET-KEY@node.example.test' },
+      'EXECUTOR_RPC_URL: must not carry a user name or password; a key goes in the path or the query',
+    ],
+    [
+      'a node address with a password',
+      {
+        EXECUTOR_WALLET_ADDRESS: WALLET,
+        EXECUTOR_RPC_URL: 'https://:SECRET-KEY@node.example.test',
+      },
+      'EXECUTOR_RPC_URL: must not carry a user name or password; a key goes in the path or the query',
+    ],
+  ])('refuses %s, and never repeats the node address back', (_name, over, issue) => {
+    const issues = issuesOf(env(over));
+    expect(issues).toEqual([issue]);
+    expect(issues.join(' ')).not.toMatch(/SECRET|node\.example/);
+  });
+
+  test('a bad wallet with no node is told about both', () => {
+    expect(issuesOf(env({ EXECUTOR_WALLET_ADDRESS: 'my-wallet' }))).toEqual([
+      'EXECUTOR_WALLET_ADDRESS: must be a Solana address',
+      'EXECUTOR_RPC_URL: is required when EXECUTOR_WALLET_ADDRESS is set',
     ]);
   });
 });
