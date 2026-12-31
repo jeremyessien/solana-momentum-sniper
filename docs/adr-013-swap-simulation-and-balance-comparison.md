@@ -122,7 +122,7 @@ Named token accounts under the newer token program are refused, as in ADR-012.
 
 ADR-002 also asks that a buy be followed by a simulated sell of the same token, to catch a token that can be bought and not sold. That is not done here. Every token the executor accepts today is on a fixed list of established ones; the check belongs with the slice that first trades anything else.
 
-One simulation is run, at the compute unit limit the caller gives. The fee depends on that limit, so a tighter one taken from a first pass saves money on every trade. That second pass is left to the slice that sends.
+One simulation is run, at the compute unit limit the caller gives. The fee depends on that limit, so a tighter one taken from a first pass lowers it. Measured on 31 December 2026 the saving is under 0.01% of an $11 trade, so the reason for a tight limit is that a transaction asking for fewer units is easier to fit in a block. That second pass is left to the slice that sends.
 
 ## Consequences
 

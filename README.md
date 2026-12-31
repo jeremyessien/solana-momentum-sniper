@@ -26,7 +26,7 @@ There are three separate programs, and they aren't joined up yet. No strategy pl
 2. **The simulator** replays those recordings through trading rules, with fees and delays included. The 101 settings it tries were fixed before I looked at any results. The best ones are frozen, then tested again on tokens they have never seen.
 3. **The executor** takes a file of swap orders and fills them on paper at live Jupiter prices. It treats every reply as untrusted. A quote outside the order's range is refused, and so are swap instructions that do anything other than the swap.
 
-The executor can also simulate the exact transaction, unsigned, and compare the wallet before and after. That is switched on by naming a wallet's public address in its settings, and it is off for now because no wallet is funded.
+The executor can also simulate the exact transaction, unsigned, and compare the wallet before and after. That is switched on by naming a wallet's public address and a node in its settings, and it is off for now because no wallet is funded.
 
 ## Before real money
 
